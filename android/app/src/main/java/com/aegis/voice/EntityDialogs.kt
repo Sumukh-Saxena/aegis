@@ -38,6 +38,10 @@ object EntityDialogs {
         val importanceSpinner = UiStyle.spinner(context, listOf("1 (Low)", "2", "3 (Normal)", "4 (High)", "5 (Critical)"), ((existing?.importance ?: 3) - 1).coerceIn(0, 4))
         val estimateInput = UiStyle.textField(context, "Estimate in minutes (0 = default)", if ((existing?.estimateMinutes ?: 0) > 0) existing!!.estimateMinutes.toString() else "")
         estimateInput.inputType = InputType.TYPE_CLASS_NUMBER
+        val progressInput = UiStyle.textField(context, "Confirmed progress (min)", if ((existing?.confirmedProgressMinutes ?: 0) > 0) existing!!.confirmedProgressMinutes.toString() else "")
+        progressInput.inputType = InputType.TYPE_CLASS_NUMBER
+        val remainingInput = UiStyle.textField(context, "Remaining override (0 = auto)", if ((existing?.remainingMinutes ?: 0) > 0) existing!!.remainingMinutes.toString() else "")
+        remainingInput.inputType = InputType.TYPE_CLASS_NUMBER
         val projectSpinner = UiStyle.spinner(context, projectLabels, selectedProject)
         val recurrenceInput = UiStyle.textField(context, "Recurrence (e.g. daily, weekdays, weekly:MON,WED)", existing?.recurrence ?: "")
         val dueLabel = UiStyle.body(context, if (dueAt > 0) "Due: ${TimeUtil.formatDateTime(dueAt)}" else "Due: none")
@@ -72,6 +76,10 @@ object EntityDialogs {
         container.addView(importanceSpinner)
         container.addView(UiStyle.muted(context, "Estimate (minutes)"))
         container.addView(estimateInput)
+        container.addView(UiStyle.muted(context, "Confirmed progress (minutes)"))
+        container.addView(progressInput)
+        container.addView(UiStyle.muted(context, "Remaining override (0 = auto)"))
+        container.addView(remainingInput)
         container.addView(UiStyle.muted(context, "Project"))
         container.addView(projectSpinner)
         container.addView(UiStyle.muted(context, "Due date"))
@@ -101,6 +109,8 @@ object EntityDialogs {
                 task.notes = notesInput.text.toString().trim()
                 task.importance = importanceSpinner.selectedItemPosition + 1
                 task.estimateMinutes = (estimateInput.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
+                task.confirmedProgressMinutes = (progressInput.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
+                task.remainingMinutes = (remainingInput.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
                 task.projectId = if (projectSpinner.selectedItemPosition == 0) "" else activeProjects[projectSpinner.selectedItemPosition - 1].id
                 task.recurrence = RecurrenceRules.normalize(recurrenceInput.text.toString())
                 if (dueAt != oldDue) {
@@ -150,6 +160,9 @@ object EntityDialogs {
         val titleInput = UiStyle.textField(context, "Project title", existing?.title ?: "")
         val descInput = UiStyle.textField(context, "Description (optional)", existing?.description ?: "", singleLine = false)
         val importanceSpinner = UiStyle.spinner(context, listOf("1 (Low)", "2", "3 (Normal)", "4 (High)", "5 (Critical)"), ((existing?.importance ?: 3) - 1).coerceIn(0, 4))
+        val minWeeklyInput = UiStyle.textField(context, "Protected weekly minutes (0 = none)", if ((existing?.minWeeklyMinutes ?: 0) > 0) existing!!.minWeeklyMinutes.toString() else "")
+        minWeeklyInput.inputType = InputType.TYPE_CLASS_NUMBER
+        val lifeAreaInput = UiStyle.textField(context, "Life area (optional)", existing?.lifeArea ?: "")
         val goalSpinner = UiStyle.spinner(context, goalLabels, selectedGoal)
         val deadlineLabel = UiStyle.body(context, if (deadline > 0) "Deadline: ${TimeUtil.formatDate(deadline)}" else "Deadline: none")
         val deadlineRow = UiStyle.row(context).apply {
@@ -177,6 +190,10 @@ object EntityDialogs {
         container.addView(descInput)
         container.addView(UiStyle.muted(context, "Importance"))
         container.addView(importanceSpinner)
+        container.addView(UiStyle.muted(context, "Protected minimum weekly minutes"))
+        container.addView(minWeeklyInput)
+        container.addView(UiStyle.muted(context, "Life area (optional)"))
+        container.addView(lifeAreaInput)
         container.addView(UiStyle.muted(context, "Linked goal"))
         container.addView(goalSpinner)
         container.addView(UiStyle.muted(context, "Deadline"))
@@ -198,6 +215,8 @@ object EntityDialogs {
                 project.title = title
                 project.description = descInput.text.toString().trim()
                 project.importance = importanceSpinner.selectedItemPosition + 1
+                project.minWeeklyMinutes = (minWeeklyInput.text.toString().trim().toIntOrNull() ?: 0).coerceAtLeast(0)
+                project.lifeArea = lifeAreaInput.text.toString().trim()
                 project.goalId = if (goalSpinner.selectedItemPosition == 0) "" else goals[goalSpinner.selectedItemPosition - 1].id
                 project.deadline = deadline
                 if (existing != null) project.status = statusSpinner.selectedItem.toString()
@@ -620,6 +639,8 @@ object EntityDialogs {
         container.addView(UiStyle.heading(activity, "Sync & Encrypted Backup", 15f))
         val deviceName = UiStyle.textField(activity, "Device name", d.deviceName)
         val syncServerCheck = CheckBox(activity).apply { text = "Run LAN sync server on this phone"; isChecked = d.syncServerEnabled }
+        val autoSyncCheck = CheckBox(activity).apply { text = "Auto-sync with peer in background"; isChecked = d.autoSyncEnabled }
+        val syncInterval = numField(d.syncIntervalMinutes)
         val syncPort = numField(d.syncPort)
         val syncPeer = UiStyle.textField(activity, "http://192.168.1.10:8765", d.syncPeerUrl)
         val syncPass = UiStyle.textField(activity, "Shared sync passphrase", sec.syncPassphrase).apply {
@@ -629,6 +650,8 @@ object EntityDialogs {
         val ipInfo = if (ips.isNotEmpty()) "This phone's LAN address: http://${ips.first()}:${d.syncPort}" else "No LAN IPv4 address detected."
         addLabeled("Device name", deviceName)
         container.addView(syncServerCheck)
+        container.addView(autoSyncCheck)
+        addLabeled("Auto-sync interval (minutes)", syncInterval)
         addLabeled("Sync server port", syncPort)
         container.addView(UiStyle.muted(activity, ipInfo))
         addLabeled("Peer URL (Windows PC)", syncPeer)
@@ -692,6 +715,8 @@ object EntityDialogs {
                         dev.googleClientId = googleClientId.text.toString().trim()
                         dev.googleCalendarId = googleCalId.text.toString().trim().ifEmpty { "primary" }
                         dev.syncServerEnabled = syncServerCheck.isChecked
+                        dev.autoSyncEnabled = autoSyncCheck.isChecked
+                        dev.syncIntervalMinutes = (syncInterval.text.toString().toIntOrNull() ?: 5).coerceIn(1, 1440)
                         dev.syncPort = (syncPort.text.toString().toIntOrNull() ?: 8765).coerceIn(1024, 65535)
                         dev.syncPeerUrl = syncPeer.text.toString().trim()
 

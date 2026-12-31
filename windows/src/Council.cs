@@ -71,55 +71,65 @@ namespace Aegis.Windows
 
             List<Perspective> voices = new List<Perspective>();
 
-            Perspective strategy = new Perspective();
-            strategy.Role = "Long-term alignment";
-            if (alignment.Length > 0)
-            {
-                strategy.View = "This touches an existing commitment (" + alignment + "). Check whether it strengthens that commitment or competes with it for the same hours.";
-                strategy.Recommendation = overloaded ? Reduce : Proceed;
-                strategy.Risk = "Even aligned opportunities can crowd out existing deadlines.";
-            }
-            else
-            {
-                strategy.View = "This does not clearly match any current project or goal" + (activeGoalTitles.Count > 0 ? " (" + String.Join(", ", activeGoalTitles.Take(3).ToArray()) + ")" : "") + ". Ask which goal it serves and what it would replace.";
-                strategy.Recommendation = Reduce;
-                strategy.Risk = "Adding unrelated commitments fragments attention.";
-            }
-            strategy.Confidence = 3;
-            voices.Add(strategy);
-
-            Perspective capacity = new Perspective();
-            capacity.Role = "Capacity and realism";
-            capacity.View = capacityDetail;
-            capacity.Recommendation = overloaded ? Reduce : Proceed;
-            capacity.Risk = overloaded
-                ? "With current commitments, adding this would make overload more likely."
-                : "Estimates are uncertain; keep a buffer and review after one week.";
-            capacity.Confidence = overloaded ? 4 : 3;
-            voices.Add(capacity);
-
+            // 1. Contrarian
+            Perspective contrarian = new Perspective();
+            contrarian.Role = "Contrarian";
             bool hardToReverse = Regex.IsMatch(lower, @"\b(quit|resign|leave|drop|sell|sign|accept|join|commit|enroll|enrol|buy|move|relocate|start a business|full time)\b");
             bool easyToTry = Regex.IsMatch(lower, @"\b(try|pilot|trial|test|small|one session|ask|explore|attend|volunteer once)\b");
-            Perspective risk = new Perspective();
-            risk.Role = "Risk and reversibility";
-            risk.View = hardToReverse
-                ? "This looks hard to reverse. Identify the exit condition, the worst realistic outcome, and what information you are missing before committing."
-                : (easyToTry ? "This looks like a small, reversible experiment. A bounded trial will produce better information than more deliberation." : "Reversibility is unclear. Define how you could undo or pause it before committing.");
-            risk.Recommendation = hardToReverse ? Reduce : (easyToTry ? Proceed : Reduce);
-            risk.Risk = hardToReverse ? "Lock-in and sunk-cost pressure if it goes badly." : "Low risk if time-boxed and reviewed.";
-            risk.Confidence = 3;
-            voices.Add(risk);
+            contrarian.View = overloaded
+                ? "Challenge the optimism: " + capacityDetail + " Saying yes assumes nothing slips, which contradicts current load."
+                : (hardToReverse
+                    ? "What is the strongest case against doing this? It looks hard to reverse, creating lock-in and sunk-cost pressure."
+                    : "Challenge the premise: is this actually worth switching attention away from your active commitments?");
+            contrarian.Recommendation = (overloaded || hardToReverse) ? Reduce : Proceed;
+            contrarian.Risk = overloaded ? "Overload and broken deadlines across existing projects." : "Opportunity cost and attention fragmentation.";
+            contrarian.Confidence = overloaded ? 4 : 3;
+            voices.Add(contrarian);
 
-            Perspective wellbeing = new Perspective();
-            wellbeing.Role = "Wellbeing and sustainability";
+            // 2. First Principles Thinker
+            Perspective firstPrinciples = new Perspective();
+            firstPrinciples.Role = "First Principles Thinker";
+            firstPrinciples.View = alignment.Length > 0
+                ? "This connects directly to '" + alignment + "'. Strip away urgency and ask what single outcome matters most here."
+                : "This does not clearly match any active project or goal" + (activeGoalTitles.Count > 0 ? " (" + String.Join(", ", activeGoalTitles.Take(3).ToArray()) + ")" : "") + ". Define the core problem before committing time.";
+            firstPrinciples.Recommendation = alignment.Length > 0 && !overloaded ? Proceed : Reduce;
+            firstPrinciples.Risk = "Solving a secondary symptom while neglecting the root objective.";
+            firstPrinciples.Confidence = 3;
+            voices.Add(firstPrinciples);
+
+            // 3. Expansionist
+            Perspective expansionist = new Perspective();
+            expansionist.Role = "Expansionist";
+            expansionist.View = easyToTry
+                ? "This is a small, reversible bet. A bounded experiment can unlock upside and real information quickly."
+                : "If this succeeds, what new capability or leverage does it create? Explore whether a smaller high-leverage version exists.";
+            expansionist.Recommendation = overloaded ? Reduce : Proceed;
+            expansionist.Risk = "Upside bias if you ignore current capacity constraints.";
+            expansionist.Confidence = 3;
+            voices.Add(expansionist);
+
+            // 4. Outsider
+            Perspective outsider = new Perspective();
+            outsider.Role = "Outsider";
             bool strain = overloaded || insights.Any(i => i.Severity >= 2 && (i.Title.IndexOf("late", StringComparison.OrdinalIgnoreCase) >= 0 || i.Title.IndexOf("neglect", StringComparison.OrdinalIgnoreCase) >= 0));
-            wellbeing.View = strain
-                ? "Your recent pattern already shows strain (" + (insights.Count > 0 ? insights[0].Title : "high load") + "). Anything new needs a corresponding removal or a firm boundary."
-                : "Current load looks manageable. Protect sleep and at least one recovery block before adding demands.";
-            wellbeing.Recommendation = strain ? Reduce : Proceed;
-            wellbeing.Risk = strain ? "Burnout, poor sleep, and neglected commitments." : "Optimism bias about free time.";
-            wellbeing.Confidence = 3;
-            voices.Add(wellbeing);
+            outsider.View = strain
+                ? "Looking only at the data, your schedule already shows strain (" + (insights.Count > 0 ? insights[0].Title : "high load") + "). An outside observer would ask what you are stopping first."
+                : "Looking only at the data (" + dueWeek + " min due vs " + availableWeek + " min free over 7 days), the load looks manageable if protected with a buffer.";
+            outsider.Recommendation = strain ? Reduce : Proceed;
+            outsider.Risk = strain ? "Burnout, late nights, and quiet neglect of long-term goals." : "Unseen hidden tasks consuming slack.";
+            outsider.Confidence = strain ? 4 : 3;
+            voices.Add(outsider);
+
+            // 5. Executor
+            Perspective executor = new Perspective();
+            executor.Role = "Executor";
+            executor.View = overloaded && gapMinutes > 0
+                ? "Next step must be concrete: you are short by ~" + gapMinutes + " minutes this week. Either cut/defer existing work first or time-box a 30-minute pilot."
+                : "Keep execution concrete: define a 30–60 minute first deliverable, attach a review date, and protect sleep and recovery blocks.";
+            executor.Recommendation = overloaded ? Reduce : Proceed;
+            executor.Risk = "Vague commitments linger open and erode trust in your plan.";
+            executor.Confidence = 4;
+            voices.Add(executor);
 
             Dictionary<string, int> votes = new Dictionary<string, int>();
             foreach (Perspective voice in voices)
@@ -141,7 +151,6 @@ namespace Aegis.Windows
             if (overloaded && verdictChoice == Proceed) verdictChoice = Reduce;
             double avgConfidence = voices.Average(v => v.Confidence);
             record.Confidence = Math.Max(1, Math.Min(5, (int)Math.Round(avgConfidence)));
-            record.Perspectives = voices;
 
             StringBuilder verdict = new StringBuilder();
             verdict.Append(verdictChoice).Append(" (").Append(best).Append(" of ").Append(voices.Count).Append(" voices)");
@@ -156,8 +165,18 @@ namespace Aegis.Windows
             {
                 verdict.Append(". Set a time limit and a review date, and protect existing commitments first.");
             }
-            if (hardToReverse) verdict.Append(" Because it is hard to reverse, get one independent opinion on the exit conditions first.");
+            if (hardToReverse) verdict.Append(" Because it is hard to reverse, verify your exit condition before committing.");
             record.Verdict = verdict.ToString();
+
+            // 6. Chairman (synthesis)
+            Perspective chairman = new Perspective();
+            chairman.Role = "Chairman";
+            chairman.View = record.Verdict;
+            chairman.Recommendation = verdictChoice;
+            chairman.Risk = overloaded ? "Proceeding without clearing " + gapMinutes + " min will displace existing priorities." : "Revisit if new urgent deadlines appear.";
+            chairman.Confidence = record.Confidence;
+            voices.Add(chairman);
+            record.Perspectives = voices;
 
             StringBuilder context = new StringBuilder();
             context.Append("Options: ");

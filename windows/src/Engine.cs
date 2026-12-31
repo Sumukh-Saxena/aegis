@@ -18,6 +18,44 @@ namespace Aegis.Windows
             return Math.Max(5, settings.DefaultTaskMinutes);
         }
 
+        /// <summary>
+        /// Remaining effort in minutes: uses explicit RemainingMinutes override when set,
+        /// otherwise EffectiveEstimate minus ConfirmedProgressMinutes (minimum 5 min when still open).
+        /// Never blindly subtracts raw app-usage minutes.
+        /// </summary>
+        public static int RemainingEstimate(SharedSettings settings, TaskItem task)
+        {
+            if (task == null || !task.IsOpen) return 0;
+            if (task.RemainingMinutes > 0) return task.RemainingMinutes;
+            int est = EffectiveEstimate(settings, task);
+            int progress = Math.Max(0, task.ConfirmedProgressMinutes);
+            if (progress <= 0) return est;
+            return Math.Max(5, est - progress);
+        }
+
+        public static bool IsBlocked(AegisState state, TaskItem task)
+        {
+            if (task == null || task.DependsOn == null || task.DependsOn.Count == 0) return false;
+            foreach (string depId in task.DependsOn)
+            {
+                if (String.IsNullOrEmpty(depId)) continue;
+                TaskItem dep = state.Tasks.FirstOrDefault(t => !t.Deleted && t.Id == depId);
+                if (dep != null && dep.IsOpen) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Applies retention policy to old raw activity records without touching tasks/logs.</summary>
+        public static int PruneOldActivities(AegisState state, long now)
+        {
+            if (state == null || state.Settings == null) return 0;
+            int days = Math.Max(7, state.Settings.ActivityRetentionDays);
+            long cutoff = now - days * 86400000L;
+            int before = state.Activities.Count;
+            state.Activities.RemoveAll(a => !a.Deleted && a.StartedAt > 0 && a.StartedAt < cutoff);
+            return before - state.Activities.Count;
+        }
+
         public static string ProjectTitle(AegisState state, string projectId)
         {
             ProjectItem project = state.FindProject(projectId);
@@ -225,10 +263,12 @@ namespace Aegis.Windows
         {
             Days = new List<DayPlan>();
             Unscheduled = new List<UnscheduledTask>();
+            ProtectedViolations = new List<string>();
         }
 
         public List<DayPlan> Days { get; set; }
         public List<UnscheduledTask> Unscheduled { get; set; }
+        public List<string> ProtectedViolations { get; set; }
         public int TotalAvailableMinutes { get; set; }
         public int TotalPlannedMinutes { get; set; }
         public int TotalDueMinutes { get; set; }
@@ -394,7 +434,7 @@ namespace Aegis.Windows
                 PriorityBreakdown breakdown = PriorityEngine.Explain(state, task, now);
                 Candidate candidate = new Candidate();
                 candidate.Task = task;
-                candidate.Remaining = StateQuery.EffectiveEstimate(settings, task);
+                candidate.Remaining = StateQuery.RemainingEstimate(settings, task);
                 candidate.Score = breakdown.Score;
                 candidate.Label = breakdown.Label;
                 candidate.HasDeadline = task.DueAt > 0;
@@ -411,6 +451,23 @@ namespace Aegis.Windows
                 candidates.Add(candidate);
                 if (candidate.HasDeadline && candidate.DeadlineDay <= horizonEnd)
                     result.TotalDueMinutes += candidate.Remaining;
+            }
+
+            // Boost priority slightly for tasks whose project has an unmet protected weekly minimum.
+            Dictionary<string, int> remainingProtected = new Dictionary<string, int>();
+            long weekStart = now - 7L * 86400000L;
+            Dictionary<string, int> loggedWeek = BehaviorEngine.WorkMinutesByProject(state, weekStart, now);
+            foreach (ProjectItem p in state.Projects.Where(p => p.IsActive && p.MinWeeklyMinutes > 0))
+            {
+                int done = 0;
+                loggedWeek.TryGetValue(p.Id, out done);
+                int need = Math.Max(0, p.MinWeeklyMinutes - done);
+                if (need > 0) remainingProtected[p.Id] = need;
+            }
+            foreach (Candidate c in candidates)
+            {
+                if (!String.IsNullOrEmpty(c.Task.ProjectId) && remainingProtected.ContainsKey(c.Task.ProjectId))
+                    c.Score += 18.0;
             }
 
             candidates = candidates
@@ -445,6 +502,8 @@ namespace Aegis.Windows
                         foreach (Candidate candidate in candidates)
                         {
                             if (candidate.Remaining <= 0) continue;
+                            if (StateQuery.IsBlocked(state, candidate.Task)) continue;
+                            if (candidate.Task.EarliestStartAt > 0 && TimeUtil.DateOnly(candidate.Task.EarliestStartAt) > date) continue;
                             int maxEnd = interval.End;
                             if (candidate.HasDeadline)
                             {
@@ -457,13 +516,17 @@ namespace Aegis.Windows
                                 }
                             }
                             if (maxEnd <= cursor) continue;
+                            int availableSlot = Math.Min(maxEnd - cursor, dayBudget - dayAllocated);
+                            int minSession = candidate.Task.MinSessionMinutes > 0 ? candidate.Task.MinSessionMinutes : 0;
+                            if (minSession > 0 && availableSlot < minSession && candidate.Remaining >= minSession) continue;
                             chosen = candidate;
                             chosenMaxEnd = maxEnd;
                             break;
                         }
                         if (chosen == null) break;
 
-                        int slotMinutes = Math.Min(chosen.Remaining, Math.Min(chosenMaxEnd - cursor, dayBudget - dayAllocated));
+                        int capSession = chosen.Task.MaxSessionMinutes > 0 ? chosen.Task.MaxSessionMinutes : Int32.MaxValue;
+                        int slotMinutes = Math.Min(chosen.Remaining, Math.Min(capSession, Math.Min(chosenMaxEnd - cursor, dayBudget - dayAllocated)));
                         if (slotMinutes <= 0) break;
                         PlanItem item = new PlanItem();
                         item.TaskId = chosen.Task.Id;
@@ -497,7 +560,12 @@ namespace Aegis.Windows
                 unscheduled.Title = candidate.Task.Title;
                 unscheduled.RemainingMinutes = candidate.Remaining;
                 unscheduled.DueAt = candidate.Task.DueAt;
-                if (candidate.HasDeadline && candidate.DeadlineDay <= horizonEnd)
+                if (StateQuery.IsBlocked(state, candidate.Task))
+                {
+                    unscheduled.Reason = "Blocked by an incomplete prerequisite task.";
+                    unscheduled.DeadlineAtRisk = candidate.HasDeadline && candidate.DeadlineDay <= horizonEnd;
+                }
+                else if (candidate.HasDeadline && candidate.DeadlineDay <= horizonEnd)
                 {
                     unscheduled.Reason = "Not enough free capacity before its deadline (" + TimeUtil.FormatDate(candidate.Task.DueAt) + ").";
                     unscheduled.DeadlineAtRisk = true;
@@ -513,6 +581,24 @@ namespace Aegis.Windows
                     unscheduled.DeadlineAtRisk = false;
                 }
                 result.Unscheduled.Add(unscheduled);
+            }
+
+            // Verify protected weekly allocations and explicitly report any violations.
+            Dictionary<string, int> plannedByProject = new Dictionary<string, int>();
+            foreach (DayPlan day in result.Days)
+                foreach (PlanItem item in day.Items)
+                    if (!String.IsNullOrEmpty(item.ProjectId))
+                        plannedByProject[item.ProjectId] = (plannedByProject.ContainsKey(item.ProjectId) ? plannedByProject[item.ProjectId] : 0) + item.Minutes;
+
+            foreach (KeyValuePair<string, int> kv in remainingProtected)
+            {
+                int planned = plannedByProject.ContainsKey(kv.Key) ? plannedByProject[kv.Key] : 0;
+                if (planned < kv.Value)
+                {
+                    ProjectItem proj = state.FindProject(kv.Key);
+                    string title = proj != null ? proj.Title : kv.Key;
+                    result.ProtectedViolations.Add(title + ": planned " + planned + " of " + kv.Value + " remaining protected min this week (shortfall " + (kv.Value - planned) + " min).");
+                }
             }
             return result;
         }

@@ -196,9 +196,21 @@ object GoogleCalendarClient {
     private const val EVENTS_ENDPOINT = "https://www.googleapis.com/calendar/v3/calendars/"
     private val UTC_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).withZone(ZoneOffset.UTC)
 
-    fun buildAuthUrl(clientId: String, redirectUri: String, state: String): String {
+    fun generateCodeVerifier(): String {
+        val bytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(bytes)
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    fun computeCodeChallengeS256(verifier: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(verifier.toByteArray(Charsets.US_ASCII))
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    fun buildAuthUrl(clientId: String, redirectUri: String, state: String, codeChallengeS256: String? = null): String {
         if (clientId.isBlank()) throw GoogleCalendarException("Enter your Google OAuth client ID first.")
-        return AUTH_ENDPOINT +
+        var url = AUTH_ENDPOINT +
             "?client_id=" + encode(clientId.trim()) +
             "&redirect_uri=" + encode(redirectUri) +
             "&response_type=code" +
@@ -207,6 +219,10 @@ object GoogleCalendarClient {
             "&prompt=consent" +
             "&include_granted_scopes=true" +
             "&state=" + encode(state)
+        if (!codeChallengeS256.isNullOrEmpty()) {
+            url += "&code_challenge=" + encode(codeChallengeS256) + "&code_challenge_method=S256"
+        }
+        return url
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
@@ -218,14 +234,15 @@ object GoogleCalendarClient {
         return secrets.googleTokenExpiresAt - now <= 60000
     }
 
-    fun exchangeCode(clientId: String, clientSecret: String, code: String, redirectUri: String, now: Long): GoogleTokenResult {
+    fun exchangeCode(clientId: String, clientSecret: String, code: String, redirectUri: String, now: Long, codeVerifier: String? = null): GoogleTokenResult {
         val form = linkedMapOf(
             "code" to code,
             "client_id" to clientId.trim(),
-            "client_secret" to clientSecret,
             "redirect_uri" to redirectUri,
             "grant_type" to "authorization_code"
         )
+        if (clientSecret.isNotEmpty()) form["client_secret"] = clientSecret
+        if (!codeVerifier.isNullOrEmpty()) form["code_verifier"] = codeVerifier
         return parseTokenResponse(postForm(TOKEN_ENDPOINT, form), now, "")
     }
 

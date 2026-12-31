@@ -19,6 +19,9 @@ class AegisApp : Application() {
     @Volatile private var syncPassphrase: String = ""
     @Volatile var lastSyncStatus: String = "Sync server stopped."
         private set
+    @Volatile var syncBusy: Boolean = false
+    @Volatile private var nextAutoSyncAt: Long = 0L
+    @Volatile private var autoSyncBackoffSeconds: Int = 60
     var onSyncStatusChanged: ((String) -> Unit)? = null
 
     override fun onCreate() {
@@ -150,6 +153,54 @@ class AegisApp : Application() {
     private fun reportSyncStatus(message: String) {
         lastSyncStatus = message
         try { onSyncStatusChanged?.invoke(message) } catch (exception: Exception) { }
+    }
+
+    fun runAutoSyncIfDue() {
+        if (syncBusy) return
+        val now = TimeUtil.now()
+        if (now < nextAutoSyncAt) return
+        val cfg = withState { store ->
+            arrayOf<Any>(
+                store.device.autoSyncEnabled,
+                store.device.syncPeerUrl.trim(),
+                store.secrets.syncPassphrase,
+                store.device.syncIntervalMinutes,
+            )
+        }
+        val enabled = cfg[0] as Boolean
+        val url = cfg[1] as String
+        val pass = cfg[2] as String
+        val intervalMin = cfg[3] as Int
+        if (!enabled || url.isEmpty() || pass.isEmpty()) return
+        nextAutoSyncAt = now + Math.max(60, intervalMin * 60) * 1000L
+        syncBusy = true
+        val snapshot = snapshotState()
+        Thread {
+            try {
+                val merged = SyncClient.syncWithPeer(url, snapshot, pass, 120000)
+                withState { store ->
+                    StateMerger.merge(store.state, merged)
+                    store.device.lastSyncAt = TimeUtil.now()
+                    store.device.lastSyncError = ""
+                    store.saveState()
+                    store.saveDevice()
+                }
+                autoSyncBackoffSeconds = 60
+                rescheduleAll()
+                reportSyncStatus("Auto-sync completed with $url")
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                withState { store ->
+                    store.device.lastSyncError = msg
+                    store.saveDevice()
+                }
+                nextAutoSyncAt = TimeUtil.now() + Math.min(3600, autoSyncBackoffSeconds) * 1000L
+                autoSyncBackoffSeconds = Math.min(3600, autoSyncBackoffSeconds * 2)
+                reportSyncStatus("Auto-sync deferred: $msg")
+            } finally {
+                syncBusy = false
+            }
+        }.start()
     }
 
     fun snapshotState(): AegisState = synchronized(stateGate) {

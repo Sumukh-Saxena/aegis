@@ -19,6 +19,7 @@ $exe = Join-Path $output 'Aegis.exe'
 # Platform-independent core (no WinForms / speech dependencies). Shared with the test runner.
 $coreNames = @(
     'Models.cs', 'TimeUtil.cs', 'LegacyModels.cs', 'LocalStore.cs', 'Sync.cs', 'Engine.cs', 'Behavior.cs',
+    'Recurrence.cs', 'Adaptive.cs', 'Simulation.cs', 'Secretary.cs',
     'Briefing.cs', 'CommandModels.cs', 'DateParser.cs', 'Commands.cs', 'CommandsExecute.cs', 'CommandsApply.cs',
     'Council.cs', 'Llm.cs', 'Import.cs', 'Activity.cs'
 )
@@ -26,7 +27,7 @@ $coreFiles = $coreNames | ForEach-Object { Join-Path $source $_ }
 
 if ($Test) {
     $exe = Join-Path $output 'Aegis.Tests.exe'
-    $files = @($coreFiles) + @((Join-Path $tests 'CoreTests.cs'), (Join-Path $tests 'EngineSyncTests.cs'))
+    $files = @($coreFiles) + @((Join-Path $tests 'CoreTests.cs'), (Join-Path $tests 'EngineSyncTests.cs'), (Join-Path $tests 'UpgradeTests.cs'))
     & $compiler /nologo /target:exe "/out:$exe" /reference:System.dll /reference:System.Core.dll /reference:System.Xml.dll /reference:System.Web.Extensions.dll /reference:System.Security.dll $files
     if ($LASTEXITCODE -ne 0) {
         throw "Windows core tests failed to compile with exit code $LASTEXITCODE."

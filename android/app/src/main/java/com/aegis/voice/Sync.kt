@@ -133,14 +133,18 @@ object StateMerger {
         if (incoming == null) return 0
         incoming.normalize()
         var changed = 0
-        changed += mergeList(local.tasks, incoming.tasks)
-        changed += mergeList(local.projects, incoming.projects)
-        changed += mergeList(local.goals, incoming.goals)
-        changed += mergeList(local.events, incoming.events)
-        changed += mergeList(local.memories, incoming.memories)
-        changed += mergeList(local.activities, incoming.activities)
-        changed += mergeList(local.workLogs, incoming.workLogs)
-        changed += mergeList(local.decisions, incoming.decisions)
+        changed += mergeList(local.tasks, incoming.tasks, local.syncConflicts, "task")
+        changed += mergeList(local.projects, incoming.projects, local.syncConflicts, "project")
+        changed += mergeList(local.goals, incoming.goals, local.syncConflicts, "goal")
+        changed += mergeList(local.events, incoming.events, local.syncConflicts, "event")
+        changed += mergeList(local.memories, incoming.memories, local.syncConflicts, "memory")
+        changed += mergeList(local.activities, incoming.activities, null, "activity")
+        changed += mergeList(local.workLogs, incoming.workLogs, null, "worklog")
+        changed += mergeList(local.decisions, incoming.decisions, null, "decision")
+        changed += mergeList(local.recurringSeries, incoming.recurringSeries, local.syncConflicts, "series")
+        changed += mergeList(local.contexts, incoming.contexts, null, "context")
+        changed += mergeList(local.recommendationOutcomes, incoming.recommendationOutcomes, null, "outcome")
+        changed += mergeList(local.syncConflicts, incoming.syncConflicts, null, "conflict")
         if (incoming.settings != null && incoming.settings.updatedAt > local.settings.updatedAt) {
             local.settings = incoming.settings
             changed++
@@ -149,7 +153,7 @@ object StateMerger {
         return changed
     }
 
-    private fun <T : EntityBase> mergeList(local: MutableList<T>, incoming: List<T>): Int {
+    private fun <T : EntityBase> mergeList(local: MutableList<T>, incoming: List<T>, conflicts: MutableList<SyncConflict>?, entityType: String): Int {
         var changed = 0
         val index = HashMap<String, Int>()
         for (i in local.indices) {
@@ -163,6 +167,17 @@ object StateMerger {
                 local.add(item)
                 changed++
             } else if (item.updatedAt > local[existingIndex].updatedAt) {
+                val existing = local[existingIndex]
+                if (conflicts != null && existing.deleted != item.deleted && Math.abs(item.updatedAt - existing.updatedAt) <= 600000L) {
+                    conflicts.add(SyncConflict().apply {
+                        this.entityType = entityType
+                        this.entityId = item.id
+                        this.title = "Concurrent delete/edit on $entityType"
+                        this.summary = "Newer change (${if (item.deleted) "deleted" else "updated"}) won over simultaneous ${if (existing.deleted) "delete" else "edit"}."
+                        this.createdAt = TimeUtil.now()
+                        this.updatedAt = TimeUtil.now()
+                    })
+                }
                 local[existingIndex] = item
                 changed++
             }

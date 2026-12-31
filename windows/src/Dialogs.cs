@@ -310,6 +310,8 @@ namespace Aegis.Windows
         private readonly ComboBox _goal;
         private readonly NumericUpDown _importance;
         private readonly NumericUpDown _estimate;
+        private readonly NumericUpDown _confirmedProgress;
+        private readonly NumericUpDown _remaining;
         private readonly DateTimePicker _due;
         private readonly ComboBox _recurrence;
         private readonly ComboBox _energy;
@@ -368,6 +370,10 @@ namespace Aegis.Windows
             Ui.Row(this, "Importance (1-5)", _importance);
             _estimate = Ui.Number(0, 1440, task.EstimateMinutes, 5);
             Ui.Row(this, "Estimate minutes (0 = default)", _estimate);
+            _confirmedProgress = Ui.Number(0, 1440, task.ConfirmedProgressMinutes, 5);
+            Ui.Row(this, "Confirmed progress minutes", _confirmedProgress);
+            _remaining = Ui.Number(0, 1440, task.RemainingMinutes, 5);
+            Ui.Row(this, "Remaining override (0 = auto)", _remaining);
             _due = Ui.When(task.DueAt, "ddd yyyy-MM-dd HH:mm", true);
             Ui.Row(this, "Due (tick to set)", _due);
 
@@ -429,6 +435,8 @@ namespace Aegis.Windows
             _task.GoalId = SelectedId(_goal);
             _task.Importance = (int)_importance.Value;
             _task.EstimateMinutes = (int)_estimate.Value;
+            _task.ConfirmedProgressMinutes = (int)_confirmedProgress.Value;
+            _task.RemainingMinutes = (int)_remaining.Value;
             _task.DueAt = due;
             if (due != oldDue) _task.ReminderSentAt = 0;
             _task.Recurrence = recurrence;
@@ -474,6 +482,8 @@ namespace Aegis.Windows
         private readonly DateTimePicker _deadline;
         private readonly ComboBox _status;
         private readonly NumericUpDown _budget;
+        private readonly NumericUpDown _minWeekly;
+        private readonly TextBox _lifeArea;
 
         public ProjectEditDialog(ProjectItem project, AegisState state, bool isNew)
         {
@@ -524,6 +534,10 @@ namespace Aegis.Windows
             Ui.Row(this, "Status", _status);
             _budget = Ui.Number(0, 10080, project.BudgetMinutesPerWeek, 30);
             Ui.Row(this, "Budget minutes per week (0 = none)", _budget);
+            _minWeekly = Ui.Number(0, 10080, project.MinWeeklyMinutes, 15);
+            Ui.Row(this, "Protected minimum weekly min", _minWeekly);
+            _lifeArea = Ui.TextBox(project.LifeArea ?? "", false);
+            Ui.Row(this, "Life area (optional)", _lifeArea);
             Ui.AddButtons(this, isNew ? "Add project" : "Save", delegate { TryApply(); });
         }
 
@@ -540,6 +554,8 @@ namespace Aegis.Windows
             _project.Deadline = Ui.PickerMillis(_deadline, true);
             _project.Status = Convert.ToString(_status.SelectedItem ?? "active");
             _project.BudgetMinutesPerWeek = (int)_budget.Value;
+            _project.MinWeeklyMinutes = (int)_minWeekly.Value;
+            _project.LifeArea = _lifeArea.Text.Trim();
             if (_project.CreatedAt == 0) _project.CreatedAt = now;
             _project.UpdatedAt = now;
             DialogResult = DialogResult.OK;

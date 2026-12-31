@@ -23,6 +23,7 @@ namespace Aegis.Windows.Tests
                 RunCouncilTests(now);
                 RunBriefingTests(now);
                 RunEngineTests(now);
+                RunUpgradeTests(now);
                 RunBehaviorTests(now);
                 RunSyncTests(now);
                 RunStoreTests(now);
@@ -420,12 +421,12 @@ namespace Aegis.Windows.Tests
             AegisState overloaded = NewState();
             overloaded.Tasks.Add(new TaskItem { Title = "Big deadline", Status = "open", DueAt = now + 4 * 3600000L, EstimateMinutes = 600, Importance = 5, CreatedAt = now - 3 * 86400000L, UpdatedAt = now });
             DecisionRecord record = CouncilEngine.Decide(overloaded, "Should I join another project or focus on my thesis?", now, null, false);
-            AssertEqual(4, record.Perspectives.Count, "four council voices");
+            AssertEqual(6, record.Perspectives.Count, "six council voices");
             Assert(record.Verdict.StartsWith(CouncilEngine.Reduce) || record.Verdict.StartsWith(CouncilEngine.Decline), "overloaded council recommends reduce/decline: " + record.Verdict);
             Assert(record.Context.Contains("Capacity next 7 days"), "council context includes capacity");
             AssertEqual(1, overloaded.Decisions.Count, "decision stored");
             string formatted = CouncilEngine.FormatDecision(record);
-            Assert(formatted.Contains("Council verdict") && formatted.Contains("Capacity and realism"), "council formatted output");
+            Assert(formatted.Contains("Council verdict") && formatted.Contains("Contrarian") && formatted.Contains("Chairman"), "council formatted output");
 
             AegisState light = NewState();
             DecisionRecord easy = CouncilEngine.Decide(light, "Should I try a one session workshop?", now, null, false);

@@ -33,11 +33,23 @@ class TaskItem : EntityBase() {
     var importance: Int = 3
     /** 0 means not estimated; the scheduler uses the default task length. */
     var estimateMinutes: Int = 0
+    var actualMinutes: Int = 0
+    var confirmedProgressMinutes: Int = 0
+    var remainingMinutes: Int = 0
     var dueAt: Long = 0L
+    var earliestStartAt: Long = 0L
+    var lockedStartAt: Long = 0L
+    var dependsOn: MutableList<String> = mutableListOf()
+    var minSessionMinutes: Int = 0
+    var maxSessionMinutes: Int = 0
+    var prepBufferMinutes: Int = 0
+    var fixed: Boolean = false
     /** When the reminder was delivered (0 = not yet delivered). Reset when a task is rescheduled. */
     var reminderSentAt: Long = 0L
     /** Empty, daily, weekdays, weekly, monthly or weekly:MON,WED. */
     var recurrence: String = ""
+    var seriesId: String = ""
+    var occurrenceKey: String = ""
     var energy: String = "any"
     var tags: MutableList<String> = mutableListOf()
     var source: String = "manual"
@@ -62,9 +74,21 @@ class TaskItem : EntityBase() {
         goalId = other.goalId
         importance = other.importance
         estimateMinutes = other.estimateMinutes
+        actualMinutes = other.actualMinutes
+        confirmedProgressMinutes = other.confirmedProgressMinutes
+        remainingMinutes = other.remainingMinutes
         dueAt = other.dueAt
+        earliestStartAt = other.earliestStartAt
+        lockedStartAt = other.lockedStartAt
+        dependsOn = other.dependsOn.toMutableList()
+        minSessionMinutes = other.minSessionMinutes
+        maxSessionMinutes = other.maxSessionMinutes
+        prepBufferMinutes = other.prepBufferMinutes
+        fixed = other.fixed
         reminderSentAt = other.reminderSentAt
         recurrence = other.recurrence
+        seriesId = other.seriesId
+        occurrenceKey = other.occurrenceKey
         energy = other.energy
         tags = other.tags.toMutableList()
         source = other.source
@@ -78,12 +102,66 @@ class ProjectItem : EntityBase() {
     var title: String = ""
     var description: String = ""
     var goalId: String = ""
+    var lifeArea: String = ""
+    var contextId: String = ""
     var importance: Int = 3
+    var startDate: Long = 0L
     var deadline: Long = 0L
     var status: String = "active"
+    var pausedUntil: Long = 0L
     var budgetMinutesPerWeek: Int = 0
+    var minWeeklyMinutes: Int = 0
+    var preferredWeeklyMinutes: Int = 0
+    var maxWeeklyMinutes: Int = 0
+    var neglectToleranceDays: Int = 0
+    var temporaryUrgency: Boolean = false
     val isActive: Boolean
         get() = !deleted && status.equals("active", true)
+}
+
+class RecurringSeries : EntityBase() {
+    var title: String = ""
+    var notes: String = ""
+    var projectId: String = ""
+    var goalId: String = ""
+    var importance: Int = 3
+    var estimateMinutes: Int = 30
+    var recurrence: String = "daily"
+    var interval: Int = 1
+    var dueMinuteOfDay: Int = 18 * 60
+    var startDate: String = ""
+    var endDate: String = ""
+    var paused: Boolean = false
+    var pausedUntil: Long = 0L
+    var exceptions: MutableList<String> = mutableListOf()
+    var missedPolicy: String = "skip"
+    var energy: String = "any"
+    var fixed: Boolean = false
+    var tags: MutableList<String> = mutableListOf()
+}
+
+class CommitmentContext : EntityBase() {
+    var title: String = ""
+    var kind: String = "period"
+    var startDate: String = ""
+    var endDate: String = ""
+    var status: String = "active"
+    var priorityMode: String = "balanced"
+}
+
+class RecommendationOutcome : EntityBase() {
+    var insightId: String = ""
+    var action: String = ""
+    var outcome: String = "ignored"
+    var note: String = ""
+}
+
+class SyncConflict : EntityBase() {
+    var entityType: String = ""
+    var entityId: String = ""
+    var title: String = ""
+    var summary: String = ""
+    var resolved: Boolean = false
 }
 
 class GoalItem : EntityBase() {
@@ -184,6 +262,10 @@ class SharedSettings {
     var weeklyBriefingMinute: Int = 17 * 60
     var proactiveReminders: Boolean = true
     var rescheduleAlertCount: Int = 2
+    var manualCapacityOverride: Boolean = false
+    var activityRetentionDays: Int = 60
+    var calendarPastDays: Int = 7
+    var calendarFutureDays: Int = 30
     var activityRules: MutableList<ActivityRule> = defaultActivityRules()
     var updatedAt: Long = 0L
 
@@ -254,9 +336,16 @@ class DeviceSettings {
     var googleClientId: String = ""
     var googleCalendarId: String = "primary"
     var googleConnected: Boolean = false
+    var autoGoogleSyncEnabled: Boolean = false
+    var googleSyncIntervalMinutes: Int = 30
+    var lastGoogleSyncError: String = ""
     var syncPort: Int = 8765
     var syncServerEnabled: Boolean = false
+    var autoSyncEnabled: Boolean = false
+    var syncIntervalMinutes: Int = 5
     var syncPeerUrl: String = ""
+    var lastSyncError: String = ""
+    var lastBackupAt: Long = 0L
     var lastMorningBriefingDate: String = ""
     var lastEveningBriefingDate: String = ""
     var lastWeeklyBriefingDate: String = ""
@@ -278,6 +367,8 @@ class DeviceSettings {
         if (llmBaseUrl.isEmpty()) llmBaseUrl = "http://localhost:11434/v1"
         if (llmModel.isEmpty()) llmModel = "llama3.1"
         if (googleCalendarId.isEmpty()) googleCalendarId = "primary"
+        if (googleSyncIntervalMinutes < 5) googleSyncIntervalMinutes = 30
+        if (syncIntervalMinutes < 1) syncIntervalMinutes = 5
         if (syncPort <= 0 || syncPort > 65535) syncPort = 8765
     }
 
@@ -304,6 +395,10 @@ class AegisState {
     var activities: MutableList<ActivityRecord> = mutableListOf()
     var workLogs: MutableList<WorkLog> = mutableListOf()
     var decisions: MutableList<DecisionRecord> = mutableListOf()
+    var recurringSeries: MutableList<RecurringSeries> = mutableListOf()
+    var contexts: MutableList<CommitmentContext> = mutableListOf()
+    var recommendationOutcomes: MutableList<RecommendationOutcome> = mutableListOf()
+    var syncConflicts: MutableList<SyncConflict> = mutableListOf()
     var settings: SharedSettings = SharedSettings()
 
     fun normalize() {

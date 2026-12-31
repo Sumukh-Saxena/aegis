@@ -6,11 +6,20 @@
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\build.ps1
    ```
-2. Run `D:\AEGIS\windows\bin\Aegis.exe`.
-   - No admin privileges or external installers are required (uses built-in .NET Framework 4.x).
-   - Data is stored under `%LocalAppData%\Aegis\` (`state.json`, `local.json`, DPAPI-encrypted `secrets.dat`, `logs\aegis.log`).
-3. **Background / Tray operation:** Closing the window minimizes Aegis to the system tray so scheduled reminders, briefings, activity sampling, and the optional LAN sync server keep running. Right-click the tray icon and choose **Exit** to stop completely.
-4. **Global push-to-talk shortcut:** Press `Ctrl+Shift+V` from anywhere to open Aegis and trigger one-shot voice recognition.
+2. Optional user-level install (Start Menu shortcut + optional background login auto-start, no admin rights required):
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1 -AutoStart -BackgroundStart
+   ```
+   To uninstall (preserving `%AppData%\Aegis`):
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\install.ps1 -Uninstall
+   ```
+3. Run `D:\AEGIS\windows\bin\Aegis.exe`.
+   - Single-instance protection prevents duplicate tray icons.
+   - Data is stored under `%AppData%\Aegis\` (`state.json`, `local.json`, DPAPI-encrypted `secrets.dat`, `logs\aegis.log`).
+4. **Background / Tray operation:** Closing the window minimizes Aegis to the system tray so scheduled reminders, briefings, activity sampling, auto-sync, and the optional LAN sync server keep running. Right-click the tray icon and choose **Exit** to stop completely.
+5. **Sleep/wake & timezone recovery:** Aegis listens to Windows `PowerModeChanged` (Resume) and `TimeChanged` events to re-check missed reminders, recurrence, and pending syncs after wake.
+6. **Global push-to-talk shortcut:** Press `Ctrl+Shift+V` from anywhere to open Aegis and trigger one-shot voice recognition.
 
 ## 2. Android Installation (Oppo Reno 13 5G / ColorOS)
 
@@ -55,8 +64,9 @@ Aegis requests only `https://www.googleapis.com/auth/calendar.readonly` — it n
 4. Create Credentials → **OAuth client ID** → Application type: **Desktop app**.
 5. Copy the **Client ID** and **Client Secret**.
 6. In Aegis (Windows **Settings → AI & Google**, Android **Settings → Optional AI & Google Calendar**), paste the Client ID, Client Secret, and Calendar ID (`primary` by default). Secrets are stored encrypted locally (DPAPI / Android Keystore).
-7. On the **Calendar** tab, click **Connect Google**. Your browser opens for consent, redirects back to `http://127.0.0.1:<port>/` with CSRF state verification, and imports events from 7 days ago to 30 days ahead.
-8. Manual events in Aegis are never overwritten or deleted by Google sync. All-day and transparent ("free") Google events are marked non-busy so they do not eat into scheduling capacity.
+7. On the **Calendar** tab, click **Connect Google**. Your browser opens for consent using **OAuth 2.0 + PKCE (S256)**, redirects back to `http://127.0.0.1:<port>/` with CSRF state verification, and imports events from your configured window (default: past 7 days to next 30 days).
+8. **Important — Google Testing-Mode 7-Day Expiration:** While your Google Cloud OAuth consent screen is in **Testing** publishing status, refresh tokens expire automatically after **7 days** (requiring reconnection). For long-term unattended use on your personal account, either move the consent screen to **In production** (for personal use, Google allows unverified personal use with an explicit warning click-through) or reconnect weekly when Aegis surfaces the `HTTP 401` error.
+9. Manual events in Aegis are never overwritten or deleted by Google sync. All-day and transparent ("free") Google events are marked non-busy so they do not eat into scheduling capacity.
 
 ## 5. Cross-Device LAN Sync & Encrypted Backups
 
@@ -96,3 +106,13 @@ Import any Markdown checklist, syllabus, or learning roadmap (`.md` / `.txt`):
 ```
 
 Aegis extracts the project title/deadline, section notes, durations, priorities, due dates, and completion status, skipping duplicate titles inside the same project.
+
+## 8. Seven-Day Acceptance-Testing Checklist (Phone + Laptop)
+
+- **Day 1 (Setup & Background):** Run `.\windows\install.ps1 -AutoStart -BackgroundStart`, reboot Windows, confirm Aegis launches silently into tray and no duplicate instance starts. Install `app-debug.apk` on Oppo Reno 13 5G, enable **Allow background activity**, lock Aegis in Recents, and add the **Aegis Voice** Quick Settings tile.
+- **Day 2 (Proactive Independence):** Disable activity tracking on Android; confirm proactive daily heads-up and task reminders still fire. Re-enable Usage Access and verify hourly distraction alerts respect quiet hours.
+- **Day 3 (Google Calendar + PKCE):** Connect Google Calendar on Windows (and Android with your own OAuth credentials), verify imported events show in Calendar/Plan, confirm manual events are untouched, and note the 7-day testing-mode refresh note above.
+- **Day 4 (Recurrence Independent of Completion):** Create a daily recurring commitment without completing Monday's occurrence; verify Tuesday–Sunday still appear cleanly in the 7-day plan with no duplicates after LAN sync.
+- **Day 5 (Protected Commitments & Simulation):** Set `MinWeeklyMinutes` on a long-term project, add a large urgent deadline, verify Aegis explicitly reports any protected shortfall. Ask the 6-voice Council (`council: should I take on another project?`) and confirm Contrarian, First Principles Thinker, Expansionist, Outsider, Executor, and Chairman all appear.
+- **Day 6 (Voice & Sync Recovery):** Test `Ctrl+Shift+V` on Windows and the Quick Settings tile on Android; confirm offline-only speech and quiet hours suppression. Turn Wi-Fi off, edit a task on both devices, reconnect, and verify encrypted LAN sync converges and records concurrent delete/edit conflicts.
+- **Day 7 (Backup & Weekly Review):** Run the Weekly Review on both devices, export an encrypted `.aegisbackup` on Windows, and restore it on Android (and verify secrets/tokens are excluded).

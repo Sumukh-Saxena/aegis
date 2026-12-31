@@ -66,6 +66,9 @@ namespace Aegis.Windows
 
         // Sync
         private readonly CheckBox _syncServerEnabled = new CheckBox();
+        private readonly CheckBox _autoSyncEnabled = new CheckBox();
+        private readonly NumericUpDown _syncIntervalMinutes = new NumericUpDown();
+        private readonly CheckBox _autoGoogleSyncEnabled = new CheckBox();
         private readonly NumericUpDown _syncPort = new NumericUpDown();
         private readonly TextBox _syncPassphrase = new TextBox();
         private readonly TextBox _syncPeerUrl = new TextBox();
@@ -387,6 +390,14 @@ namespace Aegis.Windows
             AddRow(table, "Sync passphrase", _syncPassphrase);
             _syncPeerUrl.Width = 340;
             AddRow(table, "Peer sync URL (for Sync now)", _syncPeerUrl);
+            _autoSyncEnabled.Text = "Automatically sync with peer in the background";
+            _autoSyncEnabled.AutoSize = true;
+            AddControl(table, _autoSyncEnabled);
+            PrepareNumber(_syncIntervalMinutes, 1, 1440, 1);
+            AddRow(table, "Auto-sync interval (minutes)", _syncIntervalMinutes);
+            _autoGoogleSyncEnabled.Text = "Automatically sync Google Calendar periodically";
+            _autoGoogleSyncEnabled.AutoSize = true;
+            AddControl(table, _autoGoogleSyncEnabled);
             AddHint(table, "Sync is device-to-device over your local network and optional; no cloud account is involved. The same passphrase must be set on both devices. State is encrypted on the device (PBKDF2-HMAC-SHA1, 120000 iterations, AES-256-CBC + HMAC-SHA256) before it is sent; the server only merges the newest changes and returns encrypted merged state. Open TCP port on this PC if Windows Firewall asks. The passphrase is stored encrypted with Windows DPAPI and is never synced or exported.");
             AddHint(table, "To sync PC -> Android: set this PC's peer URL on Android to http://<this-PC-IP>:<port> and run sync there. To sync Android -> PC: enter http://<android-ip>:<port> above and press Sync now. Peer URL format: http://192.168.1.10:8765");
             AddHint(table, "Backup and recovery: use 'Backup / restore' on the Now tab to export or import a passphrase-encrypted backup file. Local state is also protected against corruption: state.json.bak is kept and unreadable files are quarantined automatically.");
@@ -448,6 +459,9 @@ namespace Aegis.Windows
             _googleCalendarId.Text = _device.GoogleCalendarId ?? "";
 
             _syncServerEnabled.Checked = _device.SyncServerEnabled;
+            _autoSyncEnabled.Checked = _device.AutoSyncEnabled;
+            _syncIntervalMinutes.Value = Math.Max(1, Math.Min(1440, _device.SyncIntervalMinutes));
+            _autoGoogleSyncEnabled.Checked = _device.AutoGoogleSyncEnabled;
             _syncPort.Value = Math.Max(1024, Math.Min(65535, _device.SyncPort));
             _syncPassphrase.Text = _secrets.SyncPassphrase ?? "";
             _syncPeerUrl.Text = _device.SyncPeerUrl ?? "";
@@ -548,6 +562,9 @@ namespace Aegis.Windows
             _device.GoogleClientId = _googleClientId.Text.Trim();
             _device.GoogleCalendarId = String.IsNullOrWhiteSpace(_googleCalendarId.Text) ? "primary" : _googleCalendarId.Text.Trim();
             _device.SyncServerEnabled = _syncServerEnabled.Checked;
+            _device.AutoSyncEnabled = _autoSyncEnabled.Checked;
+            _device.SyncIntervalMinutes = (int)_syncIntervalMinutes.Value;
+            _device.AutoGoogleSyncEnabled = _autoGoogleSyncEnabled.Checked;
             _device.SyncPort = (int)_syncPort.Value;
             _device.SyncPeerUrl = _syncPeerUrl.Text.Trim();
             _device.Normalize();

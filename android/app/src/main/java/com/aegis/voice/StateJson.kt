@@ -61,15 +61,27 @@ object StateJson {
         .put("Id", t.id).put("CreatedAt", t.createdAt).put("UpdatedAt", t.updatedAt).put("Deleted", t.deleted)
         .put("Title", t.title).put("Notes", t.notes).put("Status", t.status).put("ProjectId", t.projectId)
         .put("GoalId", t.goalId).put("Importance", t.importance).put("EstimateMinutes", t.estimateMinutes)
-        .put("DueAt", t.dueAt).put("ReminderSentAt", t.reminderSentAt).put("Recurrence", t.recurrence)
+        .put("ActualMinutes", t.actualMinutes).put("ConfirmedProgressMinutes", t.confirmedProgressMinutes)
+        .put("RemainingMinutes", t.remainingMinutes)
+        .put("DueAt", t.dueAt).put("EarliestStartAt", t.earliestStartAt).put("LockedStartAt", t.lockedStartAt)
+        .put("DependsOn", JSONArray(t.dependsOn))
+        .put("MinSessionMinutes", t.minSessionMinutes).put("MaxSessionMinutes", t.maxSessionMinutes)
+        .put("PrepBufferMinutes", t.prepBufferMinutes).put("Fixed", t.fixed)
+        .put("ReminderSentAt", t.reminderSentAt).put("Recurrence", t.recurrence)
+        .put("SeriesId", t.seriesId).put("OccurrenceKey", t.occurrenceKey)
         .put("Energy", t.energy).put("Tags", JSONArray(t.tags)).put("Source", t.source)
         .put("CompletedAt", t.completedAt).put("RescheduleCount", t.rescheduleCount).put("LastWorkedAt", t.lastWorkedAt)
 
     fun projectToJson(p: ProjectItem): JSONObject = JSONObject()
         .put("Id", p.id).put("CreatedAt", p.createdAt).put("UpdatedAt", p.updatedAt).put("Deleted", p.deleted)
         .put("Title", p.title).put("Description", p.description).put("GoalId", p.goalId)
-        .put("Importance", p.importance).put("Deadline", p.deadline).put("Status", p.status)
+        .put("LifeArea", p.lifeArea).put("ContextId", p.contextId)
+        .put("Importance", p.importance).put("StartDate", p.startDate).put("Deadline", p.deadline).put("Status", p.status)
+        .put("PausedUntil", p.pausedUntil)
         .put("BudgetMinutesPerWeek", p.budgetMinutesPerWeek)
+        .put("MinWeeklyMinutes", p.minWeeklyMinutes).put("PreferredWeeklyMinutes", p.preferredWeeklyMinutes)
+        .put("MaxWeeklyMinutes", p.maxWeeklyMinutes).put("NeglectToleranceDays", p.neglectToleranceDays)
+        .put("TemporaryUrgency", p.temporaryUrgency)
 
     fun goalToJson(g: GoalItem): JSONObject = JSONObject()
         .put("Id", g.id).put("CreatedAt", g.createdAt).put("UpdatedAt", g.updatedAt).put("Deleted", g.deleted)
@@ -135,6 +147,10 @@ object StateJson {
             .put("WeeklyBriefingMinute", s.weeklyBriefingMinute)
             .put("ProactiveReminders", s.proactiveReminders)
             .put("RescheduleAlertCount", s.rescheduleAlertCount)
+            .put("ManualCapacityOverride", s.manualCapacityOverride)
+            .put("ActivityRetentionDays", s.activityRetentionDays)
+            .put("CalendarPastDays", s.calendarPastDays)
+            .put("CalendarFutureDays", s.calendarFutureDays)
             .put("ActivityRules", rules)
             .put("UpdatedAt", s.updatedAt)
     }
@@ -149,7 +165,34 @@ object StateJson {
         .put("Activities", JSONArray().also { a -> state.activities.forEach { a.put(activityToJson(it)) } })
         .put("WorkLogs", JSONArray().also { a -> state.workLogs.forEach { a.put(workLogToJson(it)) } })
         .put("Decisions", JSONArray().also { a -> state.decisions.forEach { a.put(decisionToJson(it)) } })
+        .put("RecurringSeries", JSONArray().also { a -> state.recurringSeries.forEach { a.put(seriesToJson(it)) } })
+        .put("Contexts", JSONArray().also { a -> state.contexts.forEach { a.put(contextToJson(it)) } })
+        .put("RecommendationOutcomes", JSONArray().also { a -> state.recommendationOutcomes.forEach { a.put(outcomeToJson(it)) } })
+        .put("SyncConflicts", JSONArray().also { a -> state.syncConflicts.forEach { a.put(conflictToJson(it)) } })
         .put("Settings", settingsToJson(state.settings))
+
+    fun seriesToJson(s: RecurringSeries): JSONObject = JSONObject()
+        .put("Id", s.id).put("CreatedAt", s.createdAt).put("UpdatedAt", s.updatedAt).put("Deleted", s.deleted)
+        .put("Title", s.title).put("Notes", s.notes).put("ProjectId", s.projectId).put("GoalId", s.goalId)
+        .put("Importance", s.importance).put("EstimateMinutes", s.estimateMinutes).put("Recurrence", s.recurrence)
+        .put("Interval", s.interval).put("DueMinuteOfDay", s.dueMinuteOfDay).put("StartDate", s.startDate)
+        .put("EndDate", s.endDate).put("Paused", s.paused).put("PausedUntil", s.pausedUntil)
+        .put("Exceptions", JSONArray(s.exceptions)).put("MissedPolicy", s.missedPolicy)
+        .put("Energy", s.energy).put("Fixed", s.fixed).put("Tags", JSONArray(s.tags))
+
+    fun contextToJson(c: CommitmentContext): JSONObject = JSONObject()
+        .put("Id", c.id).put("CreatedAt", c.createdAt).put("UpdatedAt", c.updatedAt).put("Deleted", c.deleted)
+        .put("Title", c.title).put("Kind", c.kind).put("StartDate", c.startDate).put("EndDate", c.endDate)
+        .put("Status", c.status).put("PriorityMode", c.priorityMode)
+
+    fun outcomeToJson(r: RecommendationOutcome): JSONObject = JSONObject()
+        .put("Id", r.id).put("CreatedAt", r.createdAt).put("UpdatedAt", r.updatedAt).put("Deleted", r.deleted)
+        .put("InsightId", r.insightId).put("Action", r.action).put("Outcome", r.outcome).put("Note", r.note)
+
+    fun conflictToJson(c: SyncConflict): JSONObject = JSONObject()
+        .put("Id", c.id).put("CreatedAt", c.createdAt).put("UpdatedAt", c.updatedAt).put("Deleted", c.deleted)
+        .put("EntityType", c.entityType).put("EntityId", c.entityId).put("Title", c.title)
+        .put("Summary", c.summary).put("Resolved", c.resolved)
 
     fun serializeState(state: AegisState): String = stateToJson(state).toString()
 
@@ -162,8 +205,13 @@ object StateJson {
         .put("LlmEnabled", d.llmEnabled).put("LlmBaseUrl", d.llmBaseUrl).put("LlmModel", d.llmModel)
         .put("CouncilUseLlm", d.councilUseLlm).put("GoogleClientId", d.googleClientId)
         .put("GoogleCalendarId", d.googleCalendarId).put("GoogleConnected", d.googleConnected)
+        .put("AutoGoogleSyncEnabled", d.autoGoogleSyncEnabled)
+        .put("GoogleSyncIntervalMinutes", d.googleSyncIntervalMinutes)
+        .put("LastGoogleSyncError", d.lastGoogleSyncError)
         .put("SyncPort", d.syncPort).put("SyncServerEnabled", d.syncServerEnabled)
-        .put("SyncPeerUrl", d.syncPeerUrl)
+        .put("AutoSyncEnabled", d.autoSyncEnabled).put("SyncIntervalMinutes", d.syncIntervalMinutes)
+        .put("SyncPeerUrl", d.syncPeerUrl).put("LastSyncError", d.lastSyncError)
+        .put("LastBackupAt", d.lastBackupAt)
         .put("LastMorningBriefingDate", d.lastMorningBriefingDate)
         .put("LastEveningBriefingDate", d.lastEveningBriefingDate)
         .put("LastWeeklyBriefingDate", d.lastWeeklyBriefingDate)
@@ -197,9 +245,22 @@ object StateJson {
         t.goalId = o.str("GoalId")
         t.importance = o.intg("Importance", 3)
         t.estimateMinutes = o.intg("EstimateMinutes")
+        t.actualMinutes = o.intg("ActualMinutes")
+        t.confirmedProgressMinutes = o.intg("ConfirmedProgressMinutes")
+        t.remainingMinutes = o.intg("RemainingMinutes")
         t.dueAt = o.lng("DueAt")
+        t.earliestStartAt = o.lng("EarliestStartAt")
+        t.lockedStartAt = o.lng("LockedStartAt")
+        t.dependsOn = mutableListOf()
+        o.arr("DependsOn")?.let { arr -> for (i in 0 until arr.length()) if (!arr.isNull(i)) t.dependsOn.add(arr.optString(i)) }
+        t.minSessionMinutes = o.intg("MinSessionMinutes")
+        t.maxSessionMinutes = o.intg("MaxSessionMinutes")
+        t.prepBufferMinutes = o.intg("PrepBufferMinutes")
+        t.fixed = o.bool("Fixed")
         t.reminderSentAt = o.lng("ReminderSentAt")
         t.recurrence = o.str("Recurrence")
+        t.seriesId = o.str("SeriesId")
+        t.occurrenceKey = o.str("OccurrenceKey")
         t.energy = o.str("Energy", "any")
         t.tags = mutableListOf()
         o.arr("Tags")?.let { array ->
@@ -223,10 +284,19 @@ object StateJson {
         p.title = o.str("Title")
         p.description = o.str("Description")
         p.goalId = o.str("GoalId")
+        p.lifeArea = o.str("LifeArea")
+        p.contextId = o.str("ContextId")
         p.importance = o.intg("Importance", 3)
+        p.startDate = o.lng("StartDate")
         p.deadline = o.lng("Deadline")
         p.status = o.str("Status", "active")
+        p.pausedUntil = o.lng("PausedUntil")
         p.budgetMinutesPerWeek = o.intg("BudgetMinutesPerWeek")
+        p.minWeeklyMinutes = o.intg("MinWeeklyMinutes")
+        p.preferredWeeklyMinutes = o.intg("PreferredWeeklyMinutes")
+        p.maxWeeklyMinutes = o.intg("MaxWeeklyMinutes")
+        p.neglectToleranceDays = o.intg("NeglectToleranceDays")
+        p.temporaryUrgency = o.bool("TemporaryUrgency")
         return p
     }
 
@@ -370,6 +440,10 @@ object StateJson {
         s.weeklyBriefingMinute = o.intg("WeeklyBriefingMinute", s.weeklyBriefingMinute)
         s.proactiveReminders = o.bool("ProactiveReminders", s.proactiveReminders)
         s.rescheduleAlertCount = o.intg("RescheduleAlertCount", s.rescheduleAlertCount)
+        s.manualCapacityOverride = o.bool("ManualCapacityOverride", s.manualCapacityOverride)
+        s.activityRetentionDays = o.intg("ActivityRetentionDays", s.activityRetentionDays).coerceAtLeast(7)
+        s.calendarPastDays = o.intg("CalendarPastDays", s.calendarPastDays).coerceAtLeast(1)
+        s.calendarFutureDays = o.intg("CalendarFutureDays", s.calendarFutureDays).coerceAtLeast(1)
         o.arr("ActivityRules")?.let { array ->
             s.activityRules = mutableListOf()
             for (i in 0 until array.length()) {
@@ -393,6 +467,41 @@ object StateJson {
         state.activities = parseList(root, "Activities") { activityFromJson(it) }
         state.workLogs = parseList(root, "WorkLogs") { workLogFromJson(it) }
         state.decisions = parseList(root, "Decisions") { decisionFromJson(it) }
+        state.recurringSeries = parseList(root, "RecurringSeries") { o ->
+            RecurringSeries().also { s ->
+                s.id = o.str("Id", s.id); s.createdAt = o.lng("CreatedAt"); s.updatedAt = o.lng("UpdatedAt"); s.deleted = o.bool("Deleted")
+                s.title = o.str("Title"); s.notes = o.str("Notes"); s.projectId = o.str("ProjectId"); s.goalId = o.str("GoalId")
+                s.importance = o.intg("Importance", 3); s.estimateMinutes = o.intg("EstimateMinutes", 30)
+                s.recurrence = o.str("Recurrence", "daily"); s.interval = o.intg("Interval", 1).coerceAtLeast(1)
+                s.dueMinuteOfDay = o.intg("DueMinuteOfDay", 18 * 60); s.startDate = o.str("StartDate"); s.endDate = o.str("EndDate")
+                s.paused = o.bool("Paused"); s.pausedUntil = o.lng("PausedUntil")
+                s.exceptions = mutableListOf()
+                o.arr("Exceptions")?.let { a -> for (i in 0 until a.length()) if (!a.isNull(i)) s.exceptions.add(a.optString(i)) }
+                s.missedPolicy = o.str("MissedPolicy", "skip"); s.energy = o.str("Energy", "any"); s.fixed = o.bool("Fixed")
+                s.tags = mutableListOf()
+                o.arr("Tags")?.let { a -> for (i in 0 until a.length()) if (!a.isNull(i)) s.tags.add(a.optString(i)) }
+            }
+        }
+        state.contexts = parseList(root, "Contexts") { o ->
+            CommitmentContext().also { c ->
+                c.id = o.str("Id", c.id); c.createdAt = o.lng("CreatedAt"); c.updatedAt = o.lng("UpdatedAt"); c.deleted = o.bool("Deleted")
+                c.title = o.str("Title"); c.kind = o.str("Kind", "period"); c.startDate = o.str("StartDate")
+                c.endDate = o.str("EndDate"); c.status = o.str("Status", "active"); c.priorityMode = o.str("PriorityMode", "balanced")
+            }
+        }
+        state.recommendationOutcomes = parseList(root, "RecommendationOutcomes") { o ->
+            RecommendationOutcome().also { r ->
+                r.id = o.str("Id", r.id); r.createdAt = o.lng("CreatedAt"); r.updatedAt = o.lng("UpdatedAt"); r.deleted = o.bool("Deleted")
+                r.insightId = o.str("InsightId"); r.action = o.str("Action"); r.outcome = o.str("Outcome", "ignored"); r.note = o.str("Note")
+            }
+        }
+        state.syncConflicts = parseList(root, "SyncConflicts") { o ->
+            SyncConflict().also { c ->
+                c.id = o.str("Id", c.id); c.createdAt = o.lng("CreatedAt"); c.updatedAt = o.lng("UpdatedAt"); c.deleted = o.bool("Deleted")
+                c.entityType = o.str("EntityType"); c.entityId = o.str("EntityId"); c.title = o.str("Title")
+                c.summary = o.str("Summary"); c.resolved = o.bool("Resolved")
+            }
+        }
         root.sub("Settings")?.let { state.settings = settingsFromJson(it) }
         state.normalize()
         return state
@@ -430,9 +539,16 @@ object StateJson {
         d.googleClientId = o.str("GoogleClientId")
         d.googleCalendarId = o.str("GoogleCalendarId", "primary")
         d.googleConnected = o.bool("GoogleConnected")
+        d.autoGoogleSyncEnabled = o.bool("AutoGoogleSyncEnabled")
+        d.googleSyncIntervalMinutes = o.intg("GoogleSyncIntervalMinutes", 30)
+        d.lastGoogleSyncError = o.str("LastGoogleSyncError")
         d.syncPort = o.intg("SyncPort", 8765)
         d.syncServerEnabled = o.bool("SyncServerEnabled")
+        d.autoSyncEnabled = o.bool("AutoSyncEnabled")
+        d.syncIntervalMinutes = o.intg("SyncIntervalMinutes", 5)
         d.syncPeerUrl = o.str("SyncPeerUrl")
+        d.lastSyncError = o.str("LastSyncError")
+        d.lastBackupAt = o.lng("LastBackupAt")
         d.lastMorningBriefingDate = o.str("LastMorningBriefingDate")
         d.lastEveningBriefingDate = o.str("LastEveningBriefingDate")
         d.lastWeeklyBriefingDate = o.str("LastWeeklyBriefingDate")

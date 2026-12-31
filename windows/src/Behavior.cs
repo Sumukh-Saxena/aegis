@@ -14,6 +14,9 @@ namespace Aegis.Windows
             Detail = "";
             Recommendation = "";
             Evidence = new List<string>();
+            Kind = "inference";
+            Confidence = "medium";
+            ObservationDays = 7;
         }
 
         public string Id { get; set; }
@@ -24,6 +27,11 @@ namespace Aegis.Windows
         public string Recommendation { get; set; }
         public List<string> Evidence { get; set; }
         public long GeneratedAt { get; set; }
+        /// <summary>fact | inference | confirmed | speculation</summary>
+        public string Kind { get; set; }
+        /// <summary>low | medium | high</summary>
+        public string Confidence { get; set; }
+        public int ObservationDays { get; set; }
     }
 
     /// <summary>
@@ -47,8 +55,13 @@ namespace Aegis.Windows
             AddAvoidance(state, now, insights);
             AddDistraction(state, now, insights);
             AddLateNight(state, now, insights);
+            AddUnderestimation(state, now, insights);
             AddFocusStrength(state, now, insights);
 
+            foreach (BehavioralInsight insight in insights)
+            {
+                if (insight.GeneratedAt <= 0) insight.GeneratedAt = now;
+            }
             return insights.OrderByDescending(i => i.Severity).ThenBy(i => i.Category, StringComparer.Ordinal).ToList();
         }
 
@@ -299,6 +312,22 @@ namespace Aegis.Windows
                 nights.Count + " nights in the last 7 days included work or tracked activity between 23:00 and 05:00 (" + lateMinutes + " late minutes in total).",
                 "Protect sleep: move late work into an earlier planned block, and plan lighter loads for the day after a short night.");
             insight.Evidence.Add("nights=" + nights.Count + ", lateMinutes=" + lateMinutes);
+            insights.Add(insight);
+        }
+
+        private static void AddUnderestimation(AegisState state, long now, List<BehavioralInsight> insights)
+        {
+            AdaptiveProfile profile = AdaptiveEngine.Compute(state, now);
+            if (profile.SampleCount < 5 || profile.EstimationRatio < 1.25) return;
+            BehavioralInsight insight = NewInsight(
+                "systematic-underestimation", "estimation", profile.EstimationRatio >= 1.5 ? 3 : 2,
+                "Tasks consistently take longer than estimated",
+                "Across " + profile.SampleCount + " completed tasks with logged time, actual duration was ~" + Math.Round(profile.EstimationRatio * 100) + "% of the original estimate.",
+                "Add buffer to new estimates or let Aegis apply the conservative ×" + profile.EstimateMultiplier + " adjustment.");
+            insight.Kind = "inference";
+            insight.Confidence = profile.Confidence;
+            insight.ObservationDays = 28;
+            insight.Evidence.Add("samples=" + profile.SampleCount + ", medianRatio=" + profile.EstimationRatio);
             insights.Add(insight);
         }
 

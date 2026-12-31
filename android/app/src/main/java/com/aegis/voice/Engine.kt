@@ -11,6 +11,29 @@ object StateQuery {
         return Math.max(5, settings.defaultTaskMinutes)
     }
 
+    fun remainingEstimate(settings: SharedSettings, task: TaskItem?): Int {
+        if (task == null || !task.isOpen) return 0
+        if (task.remainingMinutes > 0) return task.remainingMinutes
+        val est = effectiveEstimate(settings, task)
+        val progress = Math.max(0, task.confirmedProgressMinutes)
+        return if (progress <= 0) est else Math.max(5, est - progress)
+    }
+
+    fun isBlocked(state: AegisState, task: TaskItem?): Boolean {
+        if (task == null || task.dependsOn.isEmpty()) return false
+        return task.dependsOn.any { depId ->
+            depId.isNotEmpty() && state.tasks.any { !it.deleted && it.id == depId && it.isOpen }
+        }
+    }
+
+    fun pruneOldActivities(state: AegisState, now: Long): Int {
+        val days = Math.max(7, state.settings.activityRetentionDays)
+        val cutoff = now - days * 86400000L
+        val before = state.activities.size
+        state.activities.removeAll { !it.deleted && it.startedAt > 0 && it.startedAt < cutoff }
+        return before - state.activities.size
+    }
+
     fun projectTitle(state: AegisState, projectId: String): String = state.findProject(projectId)?.title ?: ""
 
     fun clampImportance(value: Int): Int = Math.max(1, Math.min(5, value))
@@ -152,6 +175,7 @@ class UnscheduledTask {
 class PlanResult {
     val days: MutableList<DayPlan> = mutableListOf()
     val unscheduled: MutableList<UnscheduledTask> = mutableListOf()
+    val protectedViolations: MutableList<String> = mutableListOf()
     var totalAvailableMinutes: Int = 0
     var totalPlannedMinutes: Int = 0
     var totalDueMinutes: Int = 0
@@ -285,7 +309,7 @@ object CapacityEngine {
             val breakdown = PriorityEngine.explain(state, task, now)
             val candidate = Candidate()
             candidate.task = task
-            candidate.remaining = StateQuery.effectiveEstimate(settings, task)
+            candidate.remaining = StateQuery.remainingEstimate(settings, task)
             candidate.score = breakdown.score
             candidate.label = breakdown.label
             candidate.hasDeadline = task.dueAt > 0
@@ -296,6 +320,16 @@ object CapacityEngine {
             } else today.plusDays((horizonDays + 1).toLong())
             candidates.add(candidate)
             if (candidate.hasDeadline && candidate.deadlineDay <= horizonEnd) result.totalDueMinutes += candidate.remaining
+        }
+
+        val loggedWeek = BehaviorEngine.workMinutesByProject(state, now - 7L * 86400000L, now)
+        val remainingProtected = LinkedHashMap<String, Int>()
+        for (p in state.projects.filter { it.isActive && it.minWeeklyMinutes > 0 }) {
+            val need = Math.max(0, p.minWeeklyMinutes - (loggedWeek[p.id] ?: 0))
+            if (need > 0) remainingProtected[p.id] = need
+        }
+        for (c in candidates) {
+            if (c.task.projectId.isNotEmpty() && remainingProtected.containsKey(c.task.projectId)) c.score += 18.0
         }
 
         fun deadlineSort(c: Candidate): LocalDate = if (c.hasDeadline) c.deadlineDay else LocalDate.MAX
@@ -329,6 +363,8 @@ object CapacityEngine {
                     var chosenMaxEnd = cursor
                     for (candidate in candidates) {
                         if (candidate.remaining <= 0) continue
+                        if (StateQuery.isBlocked(state, candidate.task)) continue
+                        if (candidate.task.earliestStartAt > 0 && TimeUtil.dateOnly(candidate.task.earliestStartAt) > date) continue
                         var maxEnd = interval.end
                         if (candidate.hasDeadline) {
                             val dueDay = candidate.deadlineDay
@@ -339,13 +375,16 @@ object CapacityEngine {
                             }
                         }
                         if (maxEnd <= cursor) continue
+                        val availSlot = Math.min(maxEnd - cursor, dayBudget - dayAllocated)
+                        if (candidate.task.minSessionMinutes > 0 && availSlot < candidate.task.minSessionMinutes && candidate.remaining >= candidate.task.minSessionMinutes) continue
                         chosen = candidate
                         chosenMaxEnd = maxEnd
                         break
                     }
                     if (chosen == null) break
 
-                    val slotMinutes = Math.min(chosen.remaining, Math.min(chosenMaxEnd - cursor, dayBudget - dayAllocated))
+                    val capSession = if (chosen.task.maxSessionMinutes > 0) chosen.task.maxSessionMinutes else Int.MAX_VALUE
+                    val slotMinutes = Math.min(chosen.remaining, Math.min(capSession, Math.min(chosenMaxEnd - cursor, dayBudget - dayAllocated)))
                     if (slotMinutes <= 0) break
                     val item = PlanItem()
                     item.taskId = chosen.task.id
@@ -378,7 +417,10 @@ object CapacityEngine {
             unscheduled.title = candidate.task.title
             unscheduled.remainingMinutes = candidate.remaining
             unscheduled.dueAt = candidate.task.dueAt
-            if (candidate.hasDeadline && candidate.deadlineDay <= horizonEnd) {
+            if (StateQuery.isBlocked(state, candidate.task)) {
+                unscheduled.reason = "Blocked by an incomplete prerequisite task."
+                unscheduled.deadlineAtRisk = candidate.hasDeadline && candidate.deadlineDay <= horizonEnd
+            } else if (candidate.hasDeadline && candidate.deadlineDay <= horizonEnd) {
                 unscheduled.reason = "Not enough free capacity before its deadline (" + TimeUtil.formatDate(candidate.task.dueAt) + ")."
                 unscheduled.deadlineAtRisk = true
             } else if (!candidate.hasDeadline) {
@@ -389,6 +431,17 @@ object CapacityEngine {
                 unscheduled.deadlineAtRisk = false
             }
             result.unscheduled.add(unscheduled)
+        }
+        val plannedByProject = HashMap<String, Int>()
+        for (day in result.days) for (item in day.items) {
+            if (item.projectId.isNotEmpty()) plannedByProject[item.projectId] = (plannedByProject[item.projectId] ?: 0) + item.minutes
+        }
+        for ((pid, need) in remainingProtected) {
+            val planned = plannedByProject[pid] ?: 0
+            if (planned < need) {
+                val title = state.findProject(pid)?.title ?: pid
+                result.protectedViolations.add("$title: planned $planned of $need remaining protected min this week (shortfall ${need - planned} min).")
+            }
         }
         return result
     }

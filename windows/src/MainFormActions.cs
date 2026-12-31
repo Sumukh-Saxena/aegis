@@ -25,6 +25,29 @@ namespace Aegis.Windows
         private string _lastProactiveDate = "";
         private string _lastProactiveSignature = "";
         private long _lastDistractionAlertHour;
+        private long _nextAutoSyncAt;
+        private int _autoSyncBackoffSeconds = 60;
+        private long _nextAutoGoogleSyncAt;
+        private long _lastRecurrenceCheckAt;
+
+        private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+            {
+                _nextAutoSyncAt = 0;
+                _nextAutoGoogleSyncAt = 0;
+                _lastRecurrenceCheckAt = 0;
+                try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(delegate { Timer_Tick(this, EventArgs.Empty); })); }
+                catch (Exception) { }
+            }
+        }
+
+        private void OnSystemTimeChanged(object sender, EventArgs e)
+        {
+            _lastRecurrenceCheckAt = 0;
+            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(delegate { RefreshAll(); })); }
+            catch (Exception) { }
+        }
 
         // ----------------------------------------------------------------------------------------
         // Tray / window plumbing
@@ -68,6 +91,12 @@ namespace Aegis.Windows
                 return;
             }
             try { StopRecognition(); }
+            catch (Exception) { }
+            try
+            {
+                Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                Microsoft.Win32.SystemEvents.TimeChanged -= OnSystemTimeChanged;
+            }
             catch (Exception) { }
             if (_timer != null) _timer.Stop();
             try { _speech.Stop(); _speech.Dispose(); }
@@ -491,6 +520,12 @@ namespace Aegis.Windows
             lock (_stateGate)
             {
                 long now = TimeUtil.Now();
+                if (_lastRecurrenceCheckAt == 0 || now - _lastRecurrenceCheckAt >= 1800000L)
+                {
+                    _lastRecurrenceCheckAt = now;
+                    if (RecurrenceEngine.Materialize(_store.State, now, 7) > 0) dirtyState = true;
+                    if (StateQuery.PruneOldActivities(_store.State, now) > 0) dirtyState = true;
+                }
                 if (_store.Device.ActivityEnabled)
                 {
                     if (_sampler.Sample(_store.State, _store.Device, now))
@@ -589,6 +624,31 @@ namespace Aegis.Windows
             }
             if (speakText != null) Speak(speakText, false);
             if (dirtyState || dirtyDevice || scheduledBriefing != null || proactiveText != null) RefreshAll();
+
+            // Automatic periodic LAN sync (when enabled + configured, with exponential backoff).
+            long tickNow = TimeUtil.Now();
+            bool shouldAutoSync = false;
+            bool shouldAutoGoogle = false;
+            lock (_stateGate)
+            {
+                if (_store.Device.AutoSyncEnabled && !_syncBusy
+                    && !String.IsNullOrWhiteSpace(_store.Device.SyncPeerUrl)
+                    && !String.IsNullOrEmpty(_store.Secrets.SyncPassphrase)
+                    && tickNow >= _nextAutoSyncAt)
+                {
+                    shouldAutoSync = true;
+                    _nextAutoSyncAt = tickNow + Math.Max(60, _store.Device.SyncIntervalMinutes * 60) * 1000L;
+                }
+                if (_store.Device.AutoGoogleSyncEnabled && !_googleBusy
+                    && _store.Device.GoogleConnected
+                    && tickNow >= _nextAutoGoogleSyncAt)
+                {
+                    shouldAutoGoogle = true;
+                    _nextAutoGoogleSyncAt = tickNow + Math.Max(300, _store.Device.GoogleSyncIntervalMinutes * 60) * 1000L;
+                }
+            }
+            if (shouldAutoSync) SyncNow();
+            if (shouldAutoGoogle) SyncGoogle();
         }
 
         // ----------------------------------------------------------------------------------------
@@ -718,16 +778,25 @@ namespace Aegis.Windows
             if (error != null || merged == null)
             {
                 string failure = "Sync failed: " + (error ?? "unknown error");
+                lock (_stateGate)
+                {
+                    _store.Device.LastSyncError = error ?? "unknown error";
+                    _store.SaveDevice();
+                }
+                _nextAutoSyncAt = TimeUtil.Now() + Math.Min(3600, _autoSyncBackoffSeconds) * 1000L;
+                _autoSyncBackoffSeconds = Math.Min(3600, _autoSyncBackoffSeconds * 2);
                 SetStatus(failure);
                 AppendTranscript("Aegis", failure, Color.Firebrick);
                 RefreshAll();
                 return;
             }
+            _autoSyncBackoffSeconds = 60;
             int changes;
             lock (_stateGate)
             {
                 changes = StateMerger.Merge(_store.State, merged);
                 _store.Device.LastSyncAt = TimeUtil.Now();
+                _store.Device.LastSyncError = "";
                 _store.SaveState();
                 _store.SaveDevice();
             }
@@ -775,14 +844,16 @@ namespace Aegis.Windows
                     using (LoopbackOAuthListener listener = new LoopbackOAuthListener())
                     {
                         string expectedState = Guid.NewGuid().ToString("N");
-                        string authUrl = GoogleCalendarClient.BuildAuthUrl(clientId, listener.RedirectUri, expectedState);
+                        string codeVerifier = GoogleCalendarClient.GenerateCodeVerifier();
+                        string codeChallenge = GoogleCalendarClient.ComputeCodeChallengeS256(codeVerifier);
+                        string authUrl = GoogleCalendarClient.BuildAuthUrl(clientId, listener.RedirectUri, expectedState, codeChallenge);
                         try { Process.Start(authUrl); }
                         catch (Exception exception) { throw new GoogleCalendarException("Could not open the default browser: " + exception.Message); }
                         GoogleOAuthResult oauth = listener.WaitForCode(180000);
                         if (!String.IsNullOrEmpty(oauth.Error)) throw new GoogleCalendarException("Google sign-in was refused (" + oauth.Error + ").");
                         if (oauth.State != expectedState) throw new GoogleCalendarException("The sign-in response did not match this request. Please try again.");
                         long now = TimeUtil.Now();
-                        GoogleTokenResult token = GoogleCalendarClient.ExchangeCode(clientId, clientSecret, oauth.Code, listener.RedirectUri, now);
+                        GoogleTokenResult token = GoogleCalendarClient.ExchangeCode(clientId, clientSecret, oauth.Code, listener.RedirectUri, now, codeVerifier);
                         lock (_stateGate)
                         {
                             _store.Secrets.GoogleAccessToken = token.AccessToken;

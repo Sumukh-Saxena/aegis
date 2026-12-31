@@ -260,7 +260,7 @@ object ActivityCheckScheduler {
 
     fun schedule(context: Context) {
         val app = AegisApp.get(context)
-        val enabled = app.withState { it.device.activityEnabled }
+        val enabled = app.withState { it.device.activityEnabled || it.state.settings.proactiveReminders }
         val intent = Intent(context, ActivityCheckReceiver::class.java)
         val pending = PendingIntent.getBroadcast(
             context,
@@ -367,6 +367,8 @@ class ActivityCheckReceiver : BroadcastReceiver() {
         var proactiveAlert: Pair<String, String>? = null
         val device: DeviceSettings = app.withState { store ->
             val dev = store.device.copy()
+            if (RecurrenceEngine.materialize(store.state, now, 7) > 0) store.saveState()
+            if (StateQuery.pruneOldActivities(store.state, now) > 0) store.saveState()
             if (store.device.activityEnabled) {
                 val created = ActivityAndroid.sample(context, store, now)
                 if (created >= 0) {
@@ -405,6 +407,7 @@ class ActivityCheckReceiver : BroadcastReceiver() {
         if (proactiveAlert != null) {
             NotificationHelper.showProactiveAlert(context, proactiveAlert!!.first, proactiveAlert!!.second)
         }
+        app.runAutoSyncIfDue()
         pending.finish()
     }
 }

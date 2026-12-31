@@ -53,55 +53,51 @@ object CouncilEngine {
         val alignment = findAlignment(lower, activeProjectTitles + activeGoalTitles)
 
         val voices = mutableListOf<Perspective>()
-
-        val strategy = Perspective()
-        strategy.role = "Long-term alignment"
-        if (alignment.isNotEmpty()) {
-            strategy.view = "This touches an existing commitment (" + alignment + "). Check whether it strengthens that commitment or competes with it for the same hours."
-            strategy.recommendation = if (overloaded) REDUCE else PROCEED
-            strategy.risk = "Even aligned opportunities can crowd out existing deadlines."
-        } else {
-            strategy.view = "This does not clearly match any current project or goal" +
-                (if (activeGoalTitles.isNotEmpty()) " (" + activeGoalTitles.take(3).joinToString(", ") + ")" else "") +
-                ". Ask which goal it serves and what it would replace."
-            strategy.recommendation = REDUCE
-            strategy.risk = "Adding unrelated commitments fragments attention."
-        }
-        strategy.confidence = 3
-        voices.add(strategy)
-
-        val capacity = Perspective()
-        capacity.role = "Capacity and realism"
-        capacity.view = overload.detail
-        capacity.recommendation = if (overloaded) REDUCE else PROCEED
-        capacity.risk = if (overloaded) "With current commitments, adding this would make overload more likely."
-        else "Estimates are uncertain; keep a buffer and review after one week."
-        capacity.confidence = if (overloaded) 4 else 3
-        voices.add(capacity)
-
         val hardToReverse = Regex("""\b(quit|resign|leave|drop|sell|sign|accept|join|commit|enroll|enrol|buy|move|relocate|start a business|full time)\b""").containsMatchIn(lower)
         val easyToTry = Regex("""\b(try|pilot|trial|test|small|one session|ask|explore|attend|volunteer once)\b""").containsMatchIn(lower)
-        val risk = Perspective()
-        risk.role = "Risk and reversibility"
-        risk.view = if (hardToReverse)
-            "This looks hard to reverse. Identify the exit condition, the worst realistic outcome, and what information you are missing before committing."
-        else if (easyToTry) "This looks like a small, reversible experiment. A bounded trial will produce better information than more deliberation."
-        else "Reversibility is unclear. Define how you could undo or pause it before committing."
-        risk.recommendation = if (hardToReverse) REDUCE else if (easyToTry) PROCEED else REDUCE
-        risk.risk = if (hardToReverse) "Lock-in and sunk-cost pressure if it goes badly." else "Low risk if time-boxed and reviewed."
-        risk.confidence = 3
-        voices.add(risk)
-
-        val wellbeing = Perspective()
-        wellbeing.role = "Wellbeing and sustainability"
         val strain = overloaded || insights.any { it.second >= 2 && (it.first.contains("late", true) || it.first.contains("neglect", true)) }
-        wellbeing.view = if (strain)
-            "Your recent pattern already shows strain (" + (if (insights.isNotEmpty()) insights[0].first else "high load") + "). Anything new needs a corresponding removal or a firm boundary."
-        else "Current load looks manageable. Protect sleep and at least one recovery block before adding demands."
-        wellbeing.recommendation = if (strain) REDUCE else PROCEED
-        wellbeing.risk = if (strain) "Burnout, poor sleep, and neglected commitments." else "Optimism bias about free time."
-        wellbeing.confidence = 3
-        voices.add(wellbeing)
+
+        voices.add(Perspective().apply {
+            role = "Contrarian"
+            view = if (overloaded) "Challenge the optimism: ${overload.detail} Saying yes assumes nothing slips."
+            else if (hardToReverse) "What is the strongest case against doing this? It looks hard to reverse."
+            else "Challenge the premise: is this worth pulling attention from active commitments?"
+            recommendation = if (overloaded || hardToReverse) REDUCE else PROCEED
+            risk = if (overloaded) "Overload and broken deadlines." else "Opportunity cost and attention fragmentation."
+            confidence = if (overloaded) 4 else 3
+        })
+        voices.add(Perspective().apply {
+            role = "First Principles Thinker"
+            view = if (alignment.isNotEmpty()) "Connects to '$alignment'. Ask what single outcome matters most."
+            else "No clear match to active goals. Define the core problem before committing time."
+            recommendation = if (alignment.isNotEmpty() && !overloaded) PROCEED else REDUCE
+            risk = "Solving a secondary symptom while neglecting the root objective."
+            confidence = 3
+        })
+        voices.add(Perspective().apply {
+            role = "Expansionist"
+            view = if (easyToTry) "Small, reversible bet. A bounded experiment yields real information quickly."
+            else "What capability or leverage does this create? Look for a smaller high-leverage version."
+            recommendation = if (overloaded) REDUCE else PROCEED
+            risk = "Upside bias if current capacity is ignored."
+            confidence = 3
+        })
+        voices.add(Perspective().apply {
+            role = "Outsider"
+            view = if (strain) "Your schedule already shows strain (${insights.firstOrNull()?.first ?: "high load"}). What are you stopping first?"
+            else "Data (${overload.dueWeek}m due vs ${overload.availableWeek}m free over 7d) looks manageable with a buffer."
+            recommendation = if (strain) REDUCE else PROCEED
+            risk = if (strain) "Burnout and quiet neglect of long-term goals." else "Unseen tasks consuming slack."
+            confidence = if (strain) 4 else 3
+        })
+        voices.add(Perspective().apply {
+            role = "Executor"
+            view = if (overloaded && overload.gapMinutes > 0) "Short by ~${overload.gapMinutes}m this week. Cut/defer existing work first or time-box a 30m pilot."
+            else "Define a 30–60m first deliverable, set a review date, and protect sleep."
+            recommendation = if (overloaded) REDUCE else PROCEED
+            risk = "Vague commitments linger open and erode trust in your plan."
+            confidence = 4
+        })
 
         val votes = HashMap<String, Int>()
         for (voice in voices) votes[voice.recommendation] = (votes[voice.recommendation] ?: 0) + 1
@@ -117,7 +113,6 @@ object CouncilEngine {
         if (overloaded && verdictChoice == PROCEED) verdictChoice = REDUCE
         val avgConfidence = voices.map { it.confidence }.average()
         record.confidence = Math.max(1, Math.min(5, Math.round(avgConfidence).toInt()))
-        record.perspectives = voices
 
         val verdict = StringBuilder()
         verdict.append(verdictChoice).append(" (").append(best).append(" of ").append(voices.size).append(" voices)")
@@ -129,8 +124,17 @@ object CouncilEngine {
         } else {
             verdict.append(". Set a time limit and a review date, and protect existing commitments first.")
         }
-        if (hardToReverse) verdict.append(" Because it is hard to reverse, get one independent opinion on the exit conditions first.")
+        if (hardToReverse) verdict.append(" Because it is hard to reverse, verify your exit condition before committing.")
         record.verdict = verdict.toString()
+
+        voices.add(Perspective().apply {
+            role = "Chairman"
+            view = record.verdict
+            recommendation = verdictChoice
+            risk = if (overloaded) "Proceeding without clearing ${overload.gapMinutes}m displaces existing priorities." else "Revisit if new urgent deadlines appear."
+            confidence = record.confidence
+        })
+        record.perspectives = voices
 
         val context = StringBuilder()
         context.append("Options: ")

@@ -371,12 +371,12 @@ class CoreCommandTest {
             it.estimateMinutes = 600; it.importance = 5; it.createdAt = now - 3 * DAY; it.updatedAt = now
         })
         val record = CouncilEngine.decide(overloaded, "Should I join another project or focus on my thesis?", now, null, false)
-        assertEqual(4, record.perspectives.size, "four council voices")
+        assertEqual(6, record.perspectives.size, "six council voices")
         assertTrue(record.verdict.startsWith(CouncilEngine.REDUCE) || record.verdict.startsWith(CouncilEngine.DECLINE), "overloaded council recommends reduce/decline: " + record.verdict)
         assertTrue(record.context.contains("Capacity next 7 days"), "council context includes capacity")
         assertEqual(1, overloaded.decisions.size, "decision stored")
         val formatted = CouncilEngine.formatDecision(record)
-        assertTrue(formatted.contains("Council verdict") && formatted.contains("Capacity and realism"), "council formatted output")
+        assertTrue(formatted.contains("Council verdict") && formatted.contains("Contrarian") && formatted.contains("Chairman"), "council formatted output")
 
         val light = newState()
         val easy = CouncilEngine.decide(light, "Should I try a one session workshop?", now, null, false)

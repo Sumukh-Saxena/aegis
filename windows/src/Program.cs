@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace Aegis.Windows
@@ -10,16 +13,64 @@ namespace Aegis.Windows
         private const uint ModControl = 0x0002;
         private const uint ModShift = 0x0004;
         private const int WmHotkey = 0x0312;
+        private const string MutexName = "Local\\AegisPersonalSecretary.SingleInstance";
 
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            MainForm form = new MainForm();
-            HotkeyWindow hotkey = new HotkeyWindow(form);
-            Application.ApplicationExit += delegate { hotkey.Dispose(); };
-            Application.Run(form);
+            bool startInBackground = false;
+            if (args != null)
+            {
+                foreach (string arg in args)
+                {
+                    if (String.Equals(arg, "--background", StringComparison.OrdinalIgnoreCase)
+                        || String.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
+                        startInBackground = true;
+                }
+            }
+
+            bool createdNew;
+            using (Mutex singleInstance = new Mutex(true, MutexName, out createdNew))
+            {
+                if (!createdNew)
+                {
+                    if (!startInBackground)
+                    {
+                        MessageBox.Show("Aegis is already running. Check the system tray icon or press Ctrl+Shift+V.", "Aegis", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    return;
+                }
+
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
+                {
+                    LogCrash("UI thread exception", e.Exception);
+                };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+                {
+                    LogCrash("Unhandled domain exception", e.ExceptionObject as Exception);
+                };
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                MainForm form = new MainForm(startInBackground);
+                HotkeyWindow hotkey = new HotkeyWindow(form);
+                Application.ApplicationExit += delegate { hotkey.Dispose(); };
+                Application.Run(form);
+            }
+        }
+
+        private static void LogCrash(string label, Exception exception)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Aegis", "logs");
+                Directory.CreateDirectory(dir);
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  [CRASH] " + label + ": "
+                    + (exception != null ? exception.ToString() : "unknown") + Environment.NewLine;
+                File.AppendAllText(Path.Combine(dir, "aegis.log"), line);
+            }
+            catch { }
         }
 
         private sealed class HotkeyWindow : NativeWindow, IDisposable
@@ -42,6 +93,7 @@ namespace Aegis.Windows
                 {
                     _form.Show();
                     _form.WindowState = FormWindowState.Normal;
+                    _form.Activate();
                     _form.StartPushToTalk();
                 }
                 base.WndProc(ref message);

@@ -60,9 +60,20 @@ namespace Aegis.Windows
         private ListView _insightList;
         private ListView _decisionList;
 
-        public MainForm()
+        private readonly bool _startInBackground;
+
+        public MainForm() : this(false) { }
+
+        public MainForm(bool startInBackground)
         {
+            _startInBackground = startInBackground;
             _store.Load();
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                if (RecurrenceEngine.Materialize(_store.State, now, 7) > 0) _store.SaveState();
+                if (StateQuery.PruneOldActivities(_store.State, now) > 0) _store.SaveState();
+            }
             Text = "Aegis — personal secretary (offline-first)";
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(900, 620);
@@ -80,10 +91,16 @@ namespace Aegis.Windows
             _timer.Tick += Timer_Tick;
             _timer.Start();
 
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            Microsoft.Win32.SystemEvents.TimeChanged += OnSystemTimeChanged;
             FormClosing += MainForm_FormClosing;
             UpdateSyncServer();
             RefreshAll();
             AppendTranscript("Aegis", "Ready. Your data stays on this PC unless you choose to sync. The microphone is off; Push to talk opens it for one phrase only.\n\nTry: 'add task revise notes tomorrow 5pm for 30 minutes in project Thesis', 'what should I focus on', 'morning briefing', 'council: should I take on another project this month?', 'remember that I prefer deep work in the morning'.\n\nType 'help' for all commands.", Color.DarkSlateBlue);
+            if (_startInBackground)
+            {
+                Shown += delegate { Hide(); };
+            }
         }
 
         private void BuildUi()

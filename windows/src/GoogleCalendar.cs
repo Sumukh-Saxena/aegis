@@ -216,8 +216,31 @@ namespace Aegis.Windows
         }
     }
 
+    public sealed class GoogleCalendarSummary
+    {
+        public string Id { get; set; }
+        public string Summary { get; set; }
+        public bool Primary { get; set; }
+        public string AccessRole { get; set; }
+    }
+
+    public sealed class GoogleSyncBatch
+    {
+        public GoogleSyncBatch()
+        {
+            Events = new List<GoogleEvent>();
+            CancelledExternalIds = new List<string>();
+            NextSyncToken = "";
+        }
+
+        public List<GoogleEvent> Events { get; set; }
+        public List<string> CancelledExternalIds { get; set; }
+        public string NextSyncToken { get; set; }
+        public bool FullResyncRequired { get; set; }
+    }
+
     /// <summary>
-    /// Read-only Google Calendar client using OAuth 2.0 installed-app flow and the Calendar API v3 events list.
+    /// Read-only Google Calendar client using OAuth 2.0 installed-app flow + PKCE (S256) and Calendar API v3.
     /// Scope: https://www.googleapis.com/auth/calendar.readonly. No write access is requested.
     /// </summary>
     public static class GoogleCalendarClient
@@ -226,12 +249,37 @@ namespace Aegis.Windows
         public const string TokenEndpoint = "https://oauth2.googleapis.com/token";
         public const string Scope = "https://www.googleapis.com/auth/calendar.readonly";
         private const string EventsEndpoint = "https://www.googleapis.com/calendar/v3/calendars/";
+        private const string CalendarListEndpoint = "https://www.googleapis.com/calendar/v3/users/me/calendarList";
         private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        public static string GenerateCodeVerifier()
+        {
+            byte[] bytes = new byte[32];
+            using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider())
+                rng.GetBytes(bytes);
+            return Base64UrlEncode(bytes);
+        }
+
+        public static string ComputeCodeChallengeS256(string verifier)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                return Base64UrlEncode(sha.ComputeHash(Encoding.ASCII.GetBytes(verifier ?? "")));
+        }
+
+        private static string Base64UrlEncode(byte[] bytes)
+        {
+            return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
 
         public static string BuildAuthUrl(string clientId, string redirectUri, string state)
         {
+            return BuildAuthUrl(clientId, redirectUri, state, null);
+        }
+
+        public static string BuildAuthUrl(string clientId, string redirectUri, string state, string codeChallengeS256)
+        {
             if (String.IsNullOrWhiteSpace(clientId)) throw new GoogleCalendarException("Enter your Google OAuth client ID first.");
-            return AuthEndpoint
+            string url = AuthEndpoint
                 + "?client_id=" + Uri.EscapeDataString(clientId.Trim())
                 + "&redirect_uri=" + Uri.EscapeDataString(redirectUri)
                 + "&response_type=code"
@@ -240,6 +288,47 @@ namespace Aegis.Windows
                 + "&prompt=consent"
                 + "&include_granted_scopes=true"
                 + "&state=" + Uri.EscapeDataString(state ?? "");
+            if (!String.IsNullOrEmpty(codeChallengeS256))
+                url += "&code_challenge=" + Uri.EscapeDataString(codeChallengeS256) + "&code_challenge_method=S256";
+            return url;
+        }
+
+        public static List<GoogleCalendarSummary> FetchCalendars(string accessToken)
+        {
+            if (String.IsNullOrWhiteSpace(accessToken)) throw new GoogleCalendarException("No Google access token is available.");
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(CalendarListEndpoint + "?minAccessRole=reader");
+            request.Method = "GET";
+            request.Accept = "application/json";
+            request.Timeout = 30000;
+            request.ReadWriteTimeout = 30000;
+            request.KeepAlive = false;
+            request.Headers["Authorization"] = "Bearer " + accessToken;
+            string json = ReadResponse(request, "Google calendar list request");
+            Dictionary<string, object> root = null;
+            try { root = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(json) as Dictionary<string, object>; }
+            catch (Exception) { }
+            List<GoogleCalendarSummary> list = new List<GoogleCalendarSummary>();
+            object itemsObject;
+            if (root != null && root.TryGetValue("items", out itemsObject) && itemsObject is object[])
+            {
+                foreach (object item in (object[])itemsObject)
+                {
+                    Dictionary<string, object> dict = item as Dictionary<string, object>;
+                    if (dict == null) continue;
+                    string id = GetString(dict, "id");
+                    if (String.IsNullOrEmpty(id)) continue;
+                    object primaryObj;
+                    bool primary = dict.TryGetValue("primary", out primaryObj) && primaryObj is bool && (bool)primaryObj;
+                    list.Add(new GoogleCalendarSummary
+                    {
+                        Id = id,
+                        Summary = GetString(dict, "summary") ?? id,
+                        Primary = primary,
+                        AccessRole = GetString(dict, "accessRole") ?? "reader"
+                    });
+                }
+            }
+            return list;
         }
 
         public static bool NeedsRefresh(LocalSecrets secrets, long now)
@@ -252,12 +341,18 @@ namespace Aegis.Windows
 
         public static GoogleTokenResult ExchangeCode(string clientId, string clientSecret, string code, string redirectUri, long now)
         {
+            return ExchangeCode(clientId, clientSecret, code, redirectUri, now, null);
+        }
+
+        public static GoogleTokenResult ExchangeCode(string clientId, string clientSecret, string code, string redirectUri, long now, string codeVerifier)
+        {
             Dictionary<string, string> form = new Dictionary<string, string>();
             form["code"] = code ?? "";
             form["client_id"] = (clientId ?? "").Trim();
-            form["client_secret"] = clientSecret ?? "";
+            if (!String.IsNullOrEmpty(clientSecret)) form["client_secret"] = clientSecret;
             form["redirect_uri"] = redirectUri ?? "";
             form["grant_type"] = "authorization_code";
+            if (!String.IsNullOrEmpty(codeVerifier)) form["code_verifier"] = codeVerifier;
             return ParseTokenResponse(PostForm(TokenEndpoint, form), now, "");
         }
 

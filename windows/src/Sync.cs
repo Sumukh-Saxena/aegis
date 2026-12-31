@@ -202,14 +202,18 @@ namespace Aegis.Windows
             if (local == null || incoming == null) return 0;
             incoming.Normalize();
             int changed = 0;
-            changed += MergeList(local.Tasks, incoming.Tasks);
-            changed += MergeList(local.Projects, incoming.Projects);
-            changed += MergeList(local.Goals, incoming.Goals);
-            changed += MergeList(local.Events, incoming.Events);
-            changed += MergeList(local.Memories, incoming.Memories);
-            changed += MergeList(local.Activities, incoming.Activities);
-            changed += MergeList(local.WorkLogs, incoming.WorkLogs);
-            changed += MergeList(local.Decisions, incoming.Decisions);
+            changed += MergeList(local.Tasks, incoming.Tasks, local.SyncConflicts, "task");
+            changed += MergeList(local.Projects, incoming.Projects, local.SyncConflicts, "project");
+            changed += MergeList(local.Goals, incoming.Goals, local.SyncConflicts, "goal");
+            changed += MergeList(local.Events, incoming.Events, local.SyncConflicts, "event");
+            changed += MergeList(local.Memories, incoming.Memories, local.SyncConflicts, "memory");
+            changed += MergeList(local.Activities, incoming.Activities, null, "activity");
+            changed += MergeList(local.WorkLogs, incoming.WorkLogs, null, "worklog");
+            changed += MergeList(local.Decisions, incoming.Decisions, null, "decision");
+            changed += MergeList(local.RecurringSeries, incoming.RecurringSeries, local.SyncConflicts, "series");
+            changed += MergeList(local.Contexts, incoming.Contexts, null, "context");
+            changed += MergeList(local.RecommendationOutcomes, incoming.RecommendationOutcomes, null, "outcome");
+            changed += MergeList(local.SyncConflicts, incoming.SyncConflicts, null, "conflict");
             if (incoming.Settings != null && incoming.Settings.UpdatedAt > local.Settings.UpdatedAt)
             {
                 local.Settings = incoming.Settings;
@@ -219,7 +223,7 @@ namespace Aegis.Windows
             return changed;
         }
 
-        private static int MergeList<T>(List<T> local, List<T> incoming) where T : EntityBase
+        private static int MergeList<T>(List<T> local, List<T> incoming, List<SyncConflict> conflicts, string entityType) where T : EntityBase
         {
             int changed = 0;
             Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -238,6 +242,20 @@ namespace Aegis.Windows
                 }
                 else if (item.UpdatedAt > local[existingIndex].UpdatedAt)
                 {
+                    // Record a visible conflict when one side deleted and the other edited within 10 minutes.
+                    T existing = local[existingIndex];
+                    if (conflicts != null && existing.Deleted != item.Deleted && Math.Abs(item.UpdatedAt - existing.UpdatedAt) <= 600000L)
+                    {
+                        conflicts.Add(new SyncConflict
+                        {
+                            EntityType = entityType,
+                            EntityId = item.Id,
+                            Title = "Concurrent delete/edit on " + entityType,
+                            Summary = "Newer change (" + (item.Deleted ? "deleted" : "updated") + ") won by timestamp over simultaneous " + (existing.Deleted ? "delete" : "edit") + ".",
+                            CreatedAt = TimeUtil.Now(),
+                            UpdatedAt = TimeUtil.Now()
+                        });
+                    }
                     local[existingIndex] = item;
                     changed++;
                 }
@@ -300,6 +318,8 @@ namespace Aegis.Windows
     public sealed class SyncServer : IDisposable
     {
         private const int MaxBodyBytes = 16 * 1024 * 1024;
+        private int _activeRequests;
+        private const int MaxConcurrentRequests = 4;
         private readonly Func<string, string> _processEnvelope;
         private TcpListener _listener;
         private Thread _acceptThread;
@@ -384,7 +404,17 @@ namespace Aegis.Windows
                     LastError = exception.Message;
                     continue;
                 }
-                ThreadPool.QueueUserWorkItem(delegate { HandleClient(client); });
+                if (Interlocked.Increment(ref _activeRequests) > MaxConcurrentRequests)
+                {
+                    Interlocked.Decrement(ref _activeRequests);
+                    try { client.Close(); } catch { }
+                    continue;
+                }
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { HandleClient(client); }
+                    finally { Interlocked.Decrement(ref _activeRequests); }
+                });
             }
         }
 

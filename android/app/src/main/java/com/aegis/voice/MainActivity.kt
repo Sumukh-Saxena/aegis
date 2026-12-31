@@ -63,6 +63,10 @@ class MainActivity : Activity() {
     private var syncBusy = false
     private var googleBusy = false
     private var backupBusy = false
+    private var pendingOAuthState: String? = null
+    private var pendingOAuthVerifier: String? = null
+    private var pendingOAuthClientId: String? = null
+    private var pendingOAuthCalendarId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,12 +84,14 @@ class MainActivity : Activity() {
             NotificationHelper.showQuickVoice(this)
         }
         handleVoiceLaunchIntent()
+        handleOAuthRedirectIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleVoiceLaunchIntent()
+        handleOAuthRedirectIntent(intent)
     }
 
     override fun onResume() {
@@ -890,13 +896,19 @@ class MainActivity : Activity() {
         val councilCard = UiStyle.card(this)
         val qInput = UiStyle.textField(this, "Should I take on another commitment this month?", "", singleLine = false)
         councilCard.addView(qInput, UiStyle.matchWidth(6, this))
-        councilCard.addView(UiStyle.primaryButton(this, "Ask Council") {
+        val councilButtons = UiStyle.row(this)
+        councilButtons.addView(UiStyle.primaryButton(this, "Ask Council") {
             val q = qInput.text.toString().trim()
             if (q.isNotEmpty()) {
                 qInput.text.clear()
                 runCouncil(q)
             }
         })
+        councilButtons.addView(UiStyle.spacer(this, 8))
+        councilButtons.addView(UiStyle.secondaryButton(this, "What-if simulate") {
+            showSimulationDialog()
+        })
+        councilCard.addView(councilButtons)
         contentContainer.addView(councilCard, UiStyle.matchWidth(10, this))
 
         for (decision in decisions.take(10)) {
@@ -1202,8 +1214,32 @@ class MainActivity : Activity() {
                 store.device.googleCalendarId.ifBlank { "primary" },
             )
         }
-        if (clientId.isEmpty() || clientSecret.isEmpty()) {
-            UiStyle.info(this, "Google OAuth needed", "Enter your Google OAuth Desktop Client ID and Client Secret in Settings first. Only read-only calendar scope is requested.")
+        if (clientId.isEmpty()) {
+            UiStyle.info(
+                this,
+                "Google OAuth needed",
+                "Enter your Google OAuth Client ID in Settings first.\n\n• Android OAuth client (recommended, no secret needed): redirect com.aegis.voice:/oauth2redirect.\n• Desktop OAuth client (with secret): uses loopback 127.0.0.1 redirect.",
+            )
+            return
+        }
+        // Native Android OAuth client (no client secret): use custom-scheme redirect + PKCE S256.
+        if (clientSecret.isEmpty()) {
+            val state = UUID.randomUUID().toString().replace("-", "")
+            val verifier = GoogleCalendarClient.generateCodeVerifier()
+            val challenge = GoogleCalendarClient.computeCodeChallengeS256(verifier)
+            pendingOAuthState = state
+            pendingOAuthVerifier = verifier
+            pendingOAuthClientId = clientId
+            pendingOAuthCalendarId = calendarId
+            googleBusy = true
+            setStatus("Opening browser for Google Calendar sign-in (PKCE)…")
+            val authUrl = GoogleCalendarClient.buildAuthUrl(clientId, ANDROID_OAUTH_REDIRECT, state, challenge)
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
+            } catch (e: Exception) {
+                googleBusy = false
+                setStatus("Could not open browser: ${e.message}")
+            }
             return
         }
         googleBusy = true
@@ -1212,7 +1248,9 @@ class MainActivity : Activity() {
             try {
                 LoopbackOAuthListener().use { listener ->
                     val expectedState = UUID.randomUUID().toString().replace("-", "")
-                    val authUrl = GoogleCalendarClient.buildAuthUrl(clientId, listener.redirectUri, expectedState)
+                    val codeVerifier = GoogleCalendarClient.generateCodeVerifier()
+                    val codeChallenge = GoogleCalendarClient.computeCodeChallengeS256(codeVerifier)
+                    val authUrl = GoogleCalendarClient.buildAuthUrl(clientId, listener.redirectUri, expectedState, codeChallenge)
                     runOnUiThread {
                         try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))) }
                         catch (e: Exception) { setStatus("Could not open browser: ${e.message}") }
@@ -1221,7 +1259,7 @@ class MainActivity : Activity() {
                     if (oauth.error.isNotEmpty()) throw GoogleCalendarException("Sign-in refused: ${oauth.error}")
                     if (oauth.state != expectedState) throw GoogleCalendarException("OAuth state mismatch; please try again.")
                     val now = TimeUtil.now()
-                    val token = GoogleCalendarClient.exchangeCode(clientId, clientSecret, oauth.code, listener.redirectUri, now)
+                    val token = GoogleCalendarClient.exchangeCode(clientId, clientSecret, oauth.code, listener.redirectUri, now, codeVerifier)
                     app.withState { store ->
                         store.secrets.googleAccessToken = token.accessToken
                         if (token.refreshToken.isNotEmpty()) store.secrets.googleRefreshToken = token.refreshToken
@@ -1502,6 +1540,88 @@ class MainActivity : Activity() {
         if (action == ACTION_QUICK_NOTIFICATION) toggleQuickVoiceNotification()
     }
 
+    private fun showSimulationDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), 0)
+        }
+        val titleInput = UiStyle.textField(this, "Proposed commitment title", "New project")
+        val minutesInput = UiStyle.textField(this, "Estimated minutes (next 7 days)", "180").apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+        }
+        container.addView(UiStyle.muted(this, "Commitment title"))
+        container.addView(titleInput)
+        container.addView(UiStyle.muted(this, "Total minutes within 7 days"))
+        container.addView(minutesInput)
+        AlertDialog.Builder(this)
+            .setTitle("What-if workload simulation")
+            .setView(container)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Simulate") { _, _ ->
+                val scenario = SimulationScenario().apply {
+                    kind = "add_project"
+                    title = titleInput.text.toString().trim().ifEmpty { "Proposed commitment" }
+                    addedMinutes = (minutesInput.text.toString().trim().toIntOrNull() ?: 120).coerceAtLeast(15)
+                }
+                val sim = app.withState { store -> SimulationEngine.evaluate(store.state, scenario, TimeUtil.now()) }
+                addTranscript("Aegis — Simulation", sim.summary, if (sim.feasible) UiStyle.SUCCESS else UiStyle.WARN)
+                UiStyle.info(this, if (sim.feasible) "Feasible scenario" else "Overload / Trade-off", sim.summary)
+                renderCurrentTab()
+            }
+            .show()
+    }
+
+    private fun handleOAuthRedirectIntent(incoming: Intent?) {
+        val data = incoming?.data ?: return
+        if (data.scheme != "com.aegis.voice" || data.path != "/oauth2redirect") return
+        val expectedState = pendingOAuthState ?: return
+        val verifier = pendingOAuthVerifier ?: return
+        val clientId = pendingOAuthClientId ?: return
+        val calendarId = pendingOAuthCalendarId ?: "primary"
+        pendingOAuthState = null
+        pendingOAuthVerifier = null
+        pendingOAuthClientId = null
+        pendingOAuthCalendarId = null
+
+        val error = data.getQueryParameter("error")
+        if (!error.isNullOrEmpty()) {
+            googleBusy = false
+            setStatus("Google sign-in refused: $error")
+            return
+        }
+        val state = data.getQueryParameter("state") ?: ""
+        val code = data.getQueryParameter("code") ?: ""
+        if (state != expectedState || code.isEmpty()) {
+            googleBusy = false
+            setStatus("Google OAuth state mismatch or missing code; please try again.")
+            return
+        }
+        setStatus("Completing Google Calendar authorization…")
+        worker.execute {
+            try {
+                val now = TimeUtil.now()
+                val token = GoogleCalendarClient.exchangeCode(clientId, "", code, ANDROID_OAUTH_REDIRECT, now, verifier)
+                app.withState { store ->
+                    store.secrets.googleAccessToken = token.accessToken
+                    if (token.refreshToken.isNotEmpty()) store.secrets.googleRefreshToken = token.refreshToken
+                    store.secrets.googleTokenExpiresAt = token.expiresAt
+                    store.saveSecrets()
+                }
+                val wStart = now - 7L * 86400000L
+                val wEnd = now + 30L * 86400000L
+                val fetched = GoogleCalendarClient.fetchEvents(token.accessToken, calendarId, wStart, wEnd)
+                finishGoogleSync(fetched, wStart, wEnd, "Connected Google Calendar (Android PKCE).")
+            } catch (e: Exception) {
+                runOnUiThread {
+                    googleBusy = false
+                    setStatus("Google connect failed: ${e.message}")
+                    addTranscript("Aegis", "Google connect failed: ${e.message}", UiStyle.DANGER)
+                    renderCurrentTab()
+                }
+            }
+        }
+    }
+
     private fun handleVoiceLaunchIntent() {
         if (intent?.getBooleanExtra(EXTRA_START_VOICE, false) == true) {
             intent.removeExtra(EXTRA_START_VOICE)
@@ -1520,6 +1640,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val EXTRA_START_VOICE = "startVoice"
+        const val ANDROID_OAUTH_REDIRECT = "com.aegis.voice:/oauth2redirect"
         private const val REQUEST_PERMISSION = 701
         private const val REQUEST_IMPORT_ROADMAP = 702
         private const val REQUEST_EXPORT_BACKUP = 703
