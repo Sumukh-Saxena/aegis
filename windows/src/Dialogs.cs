@@ -928,4 +928,129 @@ namespace Aegis.Windows
             }
         }
     }
+
+    /// <summary>
+    /// Lets the user inspect, edit, or pick an alternative candidate for a low-confidence or
+    /// uncalibrated voice transcript before executing any command.
+    /// </summary>
+    public sealed class VoiceConfirmDialog : Form
+    {
+        private readonly TextBox _transcript;
+        private readonly ListBox _candidates;
+
+        public string SelectedTranscript { get; private set; }
+
+        public VoiceConfirmDialog(SpeechRecognitionResult result, string reason)
+        {
+            Text = "Confirm voice command";
+            AutoScaleMode = AutoScaleMode.Font;
+            Font = Ui.BodyFont;
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            ClientSize = new Size(520, 310);
+
+            string conf = result.ConfidenceUnknown
+                ? "n/a (uncalibrated backend)"
+                : ((int)Math.Round(Math.Max(0f, Math.Min(1f, result.Confidence)) * 100f)) + "%";
+
+            Label header = new Label();
+            header.Text = reason + Environment.NewLine
+                + "Engine: " + result.Engine + "  |  Language: " + result.Language + "  |  Confidence: " + conf + Environment.NewLine
+                + "Microphone: " + result.Microphone;
+            header.Location = new Point(14, 12);
+            header.Size = new Size(492, 54);
+            header.ForeColor = Color.DarkSlateBlue;
+
+            Label editLabel = new Label();
+            editLabel.Text = "Edit transcript or confirm as heard:";
+            editLabel.Location = new Point(14, 72);
+            editLabel.AutoSize = true;
+
+            _transcript = new TextBox();
+            _transcript.Location = new Point(14, 92);
+            _transcript.Size = new Size(492, 24);
+            _transcript.Text = result.Transcript ?? "";
+
+            Label altLabel = new Label();
+            altLabel.Text = "Alternative candidates (double-click or select to use):";
+            altLabel.Location = new Point(14, 126);
+            altLabel.AutoSize = true;
+
+            _candidates = new ListBox();
+            _candidates.Location = new Point(14, 146);
+            _candidates.Size = new Size(492, 102);
+            if (result.Alternatives != null && result.Alternatives.Count > 0)
+            {
+                foreach (SpeechCandidate cand in result.Alternatives)
+                    _candidates.Items.Add(cand);
+            }
+            else
+            {
+                _candidates.Items.Add("(no additional candidates reported by recognizer)");
+                _candidates.Enabled = false;
+            }
+            _candidates.SelectedIndexChanged += delegate
+            {
+                SpeechCandidate picked = _candidates.SelectedItem as SpeechCandidate;
+                if (picked != null) _transcript.Text = picked.Text;
+            };
+            _candidates.DoubleClick += delegate
+            {
+                SpeechCandidate picked = _candidates.SelectedItem as SpeechCandidate;
+                if (picked != null)
+                {
+                    _transcript.Text = picked.Text;
+                    SelectedTranscript = _transcript.Text.Trim();
+                    DialogResult = DialogResult.OK;
+                    Close();
+                }
+            };
+
+            Button ok = new Button();
+            ok.Text = "Run command";
+            ok.Location = new Point(296, 262);
+            ok.Size = new Size(112, 30);
+            ok.Click += delegate
+            {
+                SelectedTranscript = _transcript.Text.Trim();
+                if (SelectedTranscript.Length == 0)
+                {
+                    Ui.Info(this, "Enter or pick a command, or press Cancel.");
+                    return;
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+
+            Button cancel = new Button();
+            cancel.Text = "Cancel";
+            cancel.Location = new Point(416, 262);
+            cancel.Size = new Size(90, 30);
+            cancel.DialogResult = DialogResult.Cancel;
+
+            Controls.Add(header);
+            Controls.Add(editLabel);
+            Controls.Add(_transcript);
+            Controls.Add(altLabel);
+            Controls.Add(_candidates);
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        public static bool Confirm(IWin32Window owner, SpeechRecognitionResult result, string reason, out string finalTranscript)
+        {
+            finalTranscript = null;
+            using (VoiceConfirmDialog dialog = new VoiceConfirmDialog(result, reason))
+            {
+                if (dialog.ShowDialog(owner) != DialogResult.OK) return false;
+                finalTranscript = dialog.SelectedTranscript;
+                return !String.IsNullOrWhiteSpace(finalTranscript);
+            }
+        }
+    }
 }

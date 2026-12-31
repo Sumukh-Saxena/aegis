@@ -53,6 +53,15 @@ namespace Aegis.Windows
         private readonly DateTimePicker _quietStart = TimePicker(22 * 60);
         private readonly DateTimePicker _quietEnd = TimePicker(7 * 60);
         private readonly CheckBox _speakReminders = new CheckBox();
+        private readonly ComboBox _speechEngine = new ComboBox();
+        private readonly ComboBox _speechCulture = new ComboBox();
+        private readonly ComboBox _speechMic = new ComboBox();
+        private readonly NumericUpDown _autoExecConfidence = new NumericUpDown();
+        private readonly TextBox _whisperExe = new TextBox();
+        private readonly TextBox _whisperModel = new TextBox();
+        private readonly TextBox _whisperLang = new TextBox();
+        private readonly ProgressBar _micLevelBar = new ProgressBar();
+        private readonly Label _micTestLabel = new Label();
 
         // AI & Google
         private readonly CheckBox _llmEnabled = new CheckBox();
@@ -343,7 +352,62 @@ namespace Aegis.Windows
             _speakReminders.Text = "Speak due reminders aloud (when not in quiet hours)";
             _speakReminders.AutoSize = true;
             AddControl(table, _speakReminders);
-            AddHint(table, "Aegis speaks only when you press Push to talk / Test voice, or when an enabled reminder or briefing is delivered. It never listens in the background: the microphone is opened for one-shot recognition only while you hold the Push to talk action, then switched off. Text replies always work even if audio is unavailable.");
+
+            PrepareCombo(_speechEngine, false);
+            _speechEngine.Width = 300;
+            _speechEngine.Items.AddRange(new object[] { "sapi — Windows native recognizer", "whisper — Local Whisper CLI (optional)" });
+            AddRow(table, "Recognition engine", _speechEngine);
+
+            PrepareCombo(_speechCulture, false);
+            _speechCulture.Width = 300;
+            _speechCulture.Items.Add("(auto — prefer en-IN, then en-GB/en-US)");
+            var installedRecs = SapiRecognitionProvider.InstalledRecognizers();
+            foreach (var rec in installedRecs)
+                _speechCulture.Items.Add(rec.Culture.Name + " — " + rec.Culture.DisplayName);
+            AddRow(table, "Speech language", _speechCulture);
+
+            PrepareCombo(_speechMic, false);
+            _speechMic.Width = 300;
+            _speechMic.Items.Add("(system default microphone)");
+            foreach (var mic in SpeechHardware.ListMicrophones())
+                _speechMic.Items.Add(mic.Name);
+            AddRow(table, "Microphone", _speechMic);
+
+            _micLevelBar.Minimum = 0;
+            _micLevelBar.Maximum = 100;
+            _micLevelBar.Width = 220;
+            _micLevelBar.Height = 18;
+            Button testMic = new Button();
+            testMic.Text = "Test mic (1.5s)";
+            testMic.AutoSize = true;
+            testMic.Click += delegate { TestMicrophone(); };
+            FlowLayoutPanel micPanel = new FlowLayoutPanel();
+            micPanel.AutoSize = true;
+            micPanel.Controls.Add(testMic);
+            micPanel.Controls.Add(_micLevelBar);
+            AddRow(table, "Mic level test", micPanel);
+            _micTestLabel.AutoSize = true;
+            _micTestLabel.ForeColor = Color.DimGray;
+            AddControl(table, _micTestLabel);
+
+            PrepareNumber(_autoExecConfidence, 0, 100, 5);
+            AddRow(table, "Auto-execute confidence (%)", _autoExecConfidence);
+
+            _whisperExe.Width = 300;
+            AddRow(table, "Whisper CLI exe (optional)", _whisperExe);
+            _whisperModel.Width = 300;
+            AddRow(table, "Whisper model .bin (optional)", _whisperModel);
+            _whisperLang.Width = 100;
+            AddRow(table, "Whisper language (e.g. en)", _whisperLang);
+
+            string recList = installedRecs.Count == 0
+                ? "(none installed)"
+                : String.Join(", ", installedRecs.Select(r => r.Culture.Name).ToArray());
+            string lastRec = String.IsNullOrEmpty(_device.LastRecognitionSummary) ? "(none yet)" : _device.LastRecognitionSummary;
+            AddHint(table, "Diagnostics — Installed SAPI languages: " + recList
+                + Environment.NewLine + "Last recognition: " + lastRec
+                + Environment.NewLine + "Tip: Low-confidence or Whisper transcripts always ask for confirmation before running state-changing commands.");
+            AddHint(table, "Aegis speaks only when you press Push to talk / Test voice, or when an enabled reminder or briefing is delivered. It never listens in the background.");
             return page;
         }
 
@@ -449,6 +513,31 @@ namespace Aegis.Windows
             _quietEnd.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _device.QuietEndMinute)));
             _speakReminders.Checked = _device.SpeakReminders;
 
+            _speechEngine.SelectedIndex = String.Equals(_device.SpeechEngine, "whisper", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            _speechCulture.SelectedIndex = 0;
+            if (!String.IsNullOrWhiteSpace(_device.SpeechCulture))
+            {
+                for (int i = 1; i < _speechCulture.Items.Count; i++)
+                {
+                    string item = Convert.ToString(_speechCulture.Items[i]);
+                    if (item.StartsWith(_device.SpeechCulture + " ", StringComparison.OrdinalIgnoreCase) || String.Equals(item, _device.SpeechCulture, StringComparison.OrdinalIgnoreCase))
+                    { _speechCulture.SelectedIndex = i; break; }
+                }
+            }
+            _speechMic.SelectedIndex = 0;
+            if (!String.IsNullOrWhiteSpace(_device.SpeechMicrophoneName))
+            {
+                for (int i = 1; i < _speechMic.Items.Count; i++)
+                {
+                    if (String.Equals(Convert.ToString(_speechMic.Items[i]), _device.SpeechMicrophoneName, StringComparison.OrdinalIgnoreCase))
+                    { _speechMic.SelectedIndex = i; break; }
+                }
+            }
+            _autoExecConfidence.Value = Math.Max(0, Math.Min(100, (int)Math.Round(_device.SpeechAutoExecuteConfidence * 100)));
+            _whisperExe.Text = _device.WhisperExecutablePath ?? "";
+            _whisperModel.Text = _device.WhisperModelPath ?? "";
+            _whisperLang.Text = String.IsNullOrEmpty(_device.WhisperLanguage) ? "en" : _device.WhisperLanguage;
+
             _llmEnabled.Checked = _device.LlmEnabled;
             _llmBaseUrl.Text = _device.LlmBaseUrl ?? "";
             _llmModel.Text = _device.LlmModel ?? "";
@@ -465,6 +554,41 @@ namespace Aegis.Windows
             _syncPort.Value = Math.Max(1024, Math.Min(65535, _device.SyncPort));
             _syncPassphrase.Text = _secrets.SyncPassphrase ?? "";
             _syncPeerUrl.Text = _device.SyncPeerUrl ?? "";
+        }
+
+        private void TestMicrophone()
+        {
+            string micName = _speechMic.SelectedIndex > 0 ? Convert.ToString(_speechMic.SelectedItem) : "";
+            int deviceIdx = SpeechHardware.ResolveDeviceIndex(micName);
+            _micTestLabel.Text = "Listening for 1.5 seconds — speak normally...";
+            _micLevelBar.Value = 0;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                int peak, rms;
+                string err;
+                bool ok = SpeechHardware.MeasureLevel(deviceIdx, 1500, out peak, out rms, out err);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (!ok)
+                            {
+                                _micTestLabel.Text = "Mic error: " + err;
+                                _micLevelBar.Value = 0;
+                            }
+                            else
+                            {
+                                _micLevelBar.Value = Math.Max(0, Math.Min(100, peak));
+                                string verdict = peak < 5 ? "Very quiet / check mic mute or gain" : (peak < 20 ? "Low input — speak closer or boost gain" : "Good input level");
+                                _micTestLabel.Text = "Peak: " + peak + "% | RMS: " + rms + "% — " + verdict;
+                            }
+                        }));
+                    }
+                }
+                catch { }
+            });
         }
 
         private void TestVoice()
@@ -555,6 +679,22 @@ namespace Aegis.Windows
             _device.QuietStartMinute = MinuteOf(_quietStart);
             _device.QuietEndMinute = MinuteOf(_quietEnd);
             _device.SpeakReminders = _speakReminders.Checked;
+            _device.SpeechEngine = _speechEngine.SelectedIndex == 1 ? "whisper" : "sapi";
+            if (_speechCulture.SelectedIndex <= 0)
+            {
+                _device.SpeechCulture = "";
+            }
+            else
+            {
+                string rawLang = Convert.ToString(_speechCulture.SelectedItem);
+                int dash = rawLang.IndexOf(" — ");
+                _device.SpeechCulture = dash > 0 ? rawLang.Substring(0, dash).Trim() : rawLang.Trim();
+            }
+            _device.SpeechMicrophoneName = _speechMic.SelectedIndex > 0 ? Convert.ToString(_speechMic.SelectedItem) : "";
+            _device.SpeechAutoExecuteConfidence = ((double)_autoExecConfidence.Value) / 100.0;
+            _device.WhisperExecutablePath = _whisperExe.Text.Trim();
+            _device.WhisperModelPath = _whisperModel.Text.Trim();
+            _device.WhisperLanguage = String.IsNullOrWhiteSpace(_whisperLang.Text) ? "en" : _whisperLang.Text.Trim();
             _device.LlmEnabled = _llmEnabled.Checked;
             _device.LlmBaseUrl = _llmBaseUrl.Text.Trim();
             _device.LlmModel = _llmModel.Text.Trim();

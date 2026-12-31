@@ -16,7 +16,7 @@ namespace Aegis.Windows
     {
         private const long DayMs = 86400000L;
         private bool _pttActive;
-        private SpeechRecognitionEngine _recognizer;
+        private ISpeechRecognitionProvider _recProvider;
         private SyncServer _syncServer;
         private string _syncPassphrase = "";
         private bool _syncBusy;
@@ -203,81 +203,133 @@ namespace Aegis.Windows
         {
             if (_pttActive)
             {
-                SetStatus("Already listening for one phrase...");
+                SetStatus("Already listening — stopping current capture.");
+                StopRecognition();
                 return;
             }
-            try
+            DeviceSettings devCopy;
+            lock (_stateGate)
             {
-                IList<RecognizerInfo> recognizers = SpeechRecognitionEngine.InstalledRecognizers();
-                if (recognizers.Count == 0)
-                    throw new InvalidOperationException("No local Windows speech recognizer is installed. Install a Windows speech language pack or keep typing commands.");
-                SpeechRecognitionEngine recognizer = new SpeechRecognitionEngine(recognizers[0]);
-                _recognizer = recognizer;
-                _pttActive = true;
-                recognizer.LoadGrammar(new DictationGrammar());
-                recognizer.SetInputToDefaultAudioDevice();
-                recognizer.SpeechRecognized += Recognizer_SpeechRecognized;
-                recognizer.RecognizeCompleted += Recognizer_RecognizeCompleted;
-                SetStatus("Listening once — say a command. Microphone is on only for this single phrase.");
-                recognizer.RecognizeAsync(RecognizeMode.Single);
+                devCopy = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(_store.Device));
+                devCopy.Normalize();
             }
-            catch (Exception exception)
-            {
-                StopRecognition();
-                SetStatus("Voice recognition could not start: " + exception.Message);
-                MessageBox.Show(this, "Voice recognition could not start. Check Windows microphone privacy settings and installed speech recognizers." + Environment.NewLine + exception.Message, "Aegis", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
 
-        private void Recognizer_SpeechRecognized(object sender, SpeechRecognizedEventArgs args)
-        {
-            float confidence = args.Result != null ? args.Result.Confidence : 0f;
-            string heard = args.Result != null && confidence >= 0.45f ? args.Result.Text : "";
-            try
-            {
-                BeginInvoke(new Action(delegate
+            ISpeechRecognitionProvider provider = String.Equals(devCopy.SpeechEngine, "whisper", StringComparison.OrdinalIgnoreCase)
+                ? (ISpeechRecognitionProvider)new WhisperCliRecognitionProvider()
+                : new SapiRecognitionProvider();
+            _recProvider = provider;
+            _pttActive = true;
+
+            int lastLevelShown = -1;
+            provider.StartSingleShot(
+                devCopy,
+                level =>
                 {
-                    StopRecognition();
-                    if (String.IsNullOrWhiteSpace(heard))
+                    if (Math.Abs(level - lastLevelShown) < 8) return;
+                    lastLevelShown = level;
+                    try
                     {
-                        SetStatus("No clear command heard (low confidence). Try again or type it.");
-                        AppendTranscript("Aegis", "I did not catch a clear command. Try Push to talk again or type it.", Color.Firebrick);
-                        return;
+                        if (IsHandleCreated && !IsDisposed)
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                if (_pttActive)
+                                    SetStatus("Listening (" + devCopy.SpeechEngine + ") — mic level: " + level + "%");
+                            }));
+                        }
                     }
-                    RunCommand(heard, true);
-                }));
-            }
-            catch (Exception) { }
+                    catch (Exception) { }
+                },
+                status => PostStatus(status),
+                result =>
+                {
+                    try
+                    {
+                        if (IsHandleCreated && !IsDisposed)
+                            BeginInvoke(new Action(delegate { OnRecognitionResult(result, devCopy); }));
+                    }
+                    catch (Exception) { }
+                });
         }
 
-        private void Recognizer_RecognizeCompleted(object sender, RecognizeCompletedEventArgs args)
+        private void OnRecognitionResult(SpeechRecognitionResult result, DeviceSettings settings)
         {
-            try
+            StopRecognition();
+            if (result == null) return;
+
+            string summary = result.FormatSummary();
+            lock (_stateGate)
             {
-                if (IsHandleCreated && !IsDisposed)
+                _store.Device.LastRecognitionSummary = summary;
+                _store.SaveDevice();
+            }
+
+            if (result.HasError)
+            {
+                if (String.Equals(result.ErrorKind, "cancelled", StringComparison.OrdinalIgnoreCase))
                 {
-                    BeginInvoke(new Action(delegate
-                    {
-                        bool wasActive = _pttActive;
-                        StopRecognition();
-                        if (wasActive) SetStatus("Microphone off. Ready.");
-                    }));
+                    SetStatus("Microphone off. Listening cancelled.");
+                    return;
+                }
+                string prefix = "Voice error (" + result.ErrorKind + "): ";
+                SetStatus(prefix + result.ErrorMessage);
+                AppendTranscript("Aegis — voice", prefix + result.ErrorMessage + Environment.NewLine
+                    + "Diagnostics: engine=" + result.Engine + ", language=" + result.Language + ", mic=" + result.Microphone, Color.Firebrick);
+                return;
+            }
+
+            string confText = result.ConfidenceUnknown
+                ? "n/a"
+                : ((int)Math.Round(Math.Max(0f, Math.Min(1f, result.Confidence)) * 100f)) + "%";
+            StringBuilder heardInfo = new StringBuilder();
+            heardInfo.Append("Heard (").Append(result.Engine).Append(", ").Append(result.Language).Append(", confidence ").Append(confText).Append("): ").Append(result.Transcript);
+            if (result.Alternatives != null && result.Alternatives.Count > 1)
+            {
+                heardInfo.Append(Environment.NewLine).Append("Alternatives: ")
+                    .Append(String.Join(" | ", result.Alternatives.Skip(1).Take(4).Select(a => a.ToString()).ToArray()));
+            }
+            AppendTranscript("You (voice)", heardInfo.ToString(), Color.DarkSlateGray);
+
+            ParsedCommand parsed = CommandProcessor.Parse(result.Transcript, TimeUtil.Now());
+            bool isReadOnly = parsed.Intent == CommandIntent.Briefing
+                || parsed.Intent == CommandIntent.ListTasks
+                || parsed.Intent == CommandIntent.Agenda
+                || parsed.Intent == CommandIntent.Focus
+                || parsed.Intent == CommandIntent.Recall
+                || parsed.Intent == CommandIntent.Help
+                || parsed.Intent == CommandIntent.Pause;
+
+            bool needsConfirm = result.ConfidenceUnknown
+                || (!isReadOnly && result.Confidence < settings.SpeechAutoExecuteConfidence)
+                || parsed.Intent == CommandIntent.Unknown;
+
+            string finalCommand = result.Transcript;
+            if (needsConfirm)
+            {
+                string reason = result.ConfidenceUnknown
+                    ? "Local Whisper does not report calibrated confidence scores. Review before running."
+                    : (parsed.Intent == CommandIntent.Unknown
+                        ? "The transcript was not recognized as a direct command. You can edit it below."
+                        : "Confidence is below your auto-execute threshold (" + ((int)Math.Round(settings.SpeechAutoExecuteConfidence * 100)) + "%). Review before changing data.");
+                if (!VoiceConfirmDialog.Confirm(this, result, reason, out finalCommand))
+                {
+                    SetStatus("Voice command cancelled. No changes made.");
+                    return;
                 }
             }
-            catch (Exception) { }
+
+            RunCommand(finalCommand, true);
         }
 
         private void StopRecognition()
         {
-            SpeechRecognitionEngine recognizer = _recognizer;
-            _recognizer = null;
+            ISpeechRecognitionProvider provider = _recProvider;
+            _recProvider = null;
             _pttActive = false;
-            if (recognizer != null)
+            if (provider != null)
             {
-                try { recognizer.RecognizeAsyncCancel(); }
-                catch (Exception) { }
-                try { recognizer.Dispose(); }
-                catch (Exception) { }
+                try { provider.Stop(); } catch (Exception) { }
+                try { provider.Dispose(); } catch (Exception) { }
             }
             if (!IsDisposed) SetStatus("Microphone off.");
         }

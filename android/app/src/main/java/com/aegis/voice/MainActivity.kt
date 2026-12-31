@@ -1161,28 +1161,96 @@ class MainActivity : Activity() {
                 override fun onEndOfSpeech() = setStatus("Processing on this device…")
                 override fun onError(error: Int) {
                     stopRecognition()
-                    setStatus("Offline recognition stopped (code $error). Try again when ready.")
+                    val detail = describeSpeechError(error)
+                    setStatus("Offline voice error ($error): $detail")
+                    addTranscript("Aegis — voice", "Offline recognition stopped: $detail (code $error).", UiStyle.WARN)
+                    renderCurrentTab()
                 }
                 override fun onResults(results: Bundle?) {
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     stopRecognition()
-                    if (text.isNullOrBlank()) setStatus("No clear command heard.")
-                    else runCommand(text, fromVoice = true)
+                    val best = candidates.firstOrNull()?.trim().orEmpty()
+                    if (best.isEmpty()) {
+                        setStatus("No clear command heard. Check microphone and offline speech pack.")
+                        return
+                    }
+                    val bestConf = scores?.firstOrNull() ?: -1f
+                    val confLabel = if (bestConf >= 0f) "${Math.round(bestConf * 100)}%" else "n/a"
+                    val parsed = CommandProcessor.parse(best, TimeUtil.now())
+                    val isReadOnly = parsed.intent in setOf(
+                        CommandIntent.BRIEFING, CommandIntent.LIST_TASKS, CommandIntent.AGENDA,
+                        CommandIntent.FOCUS, CommandIntent.RECALL, CommandIntent.HELP, CommandIntent.PAUSE,
+                    )
+                    val uncertain = (bestConf in 0f..0.649f && !isReadOnly) || parsed.intent == CommandIntent.UNKNOWN
+                    addTranscript("You (voice)", "Heard ($confLabel): $best" +
+                        (if (candidates.size > 1) "\nAlternatives: " + candidates.drop(1).take(3).joinToString(" | ") else ""), UiStyle.MUTED)
+                    if (uncertain) {
+                        showVoiceConfirmDialog(candidates, scores, confLabel)
+                    } else {
+                        runCommand(best, fromVoice = true)
+                    }
                 }
                 override fun onPartialResults(partialResults: Bundle?) = Unit
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
             })
+            val preferredLocale = java.util.Locale.getDefault().let { loc ->
+                if (loc.language.equals("en", true)) loc.toLanguageTag() else "en-IN"
+            }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, preferredLocale)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             }
             sr.startListening(intent)
         } catch (exception: RuntimeException) {
             stopRecognition()
             setStatus("Could not start on-device recognizer: ${exception.message}")
         }
+    }
+
+    private fun describeSpeechError(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error — check microphone access and whether another app is using the mic."
+        SpeechRecognizer.ERROR_CLIENT -> "Client-side recognition error — try again."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error — Aegis uses offline recognition only; download an offline English language pack."
+        SpeechRecognizer.ERROR_NO_MATCH -> "No speech matched — speak clearly and try a shorter command or type it."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer is busy — wait a moment and try again."
+        SpeechRecognizer.ERROR_SERVER -> "On-device recognizer service error — check downloaded offline speech languages."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected before timeout."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Requested offline language is not installed — download English (India) or English in Android Settings."
+        else -> "Recognition failed (Android error code $error)."
+    }
+
+    private fun showVoiceConfirmDialog(candidates: List<String>, scores: FloatArray?, confLabel: String) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), 0)
+        }
+        val edit = UiStyle.textField(this, "Edit command", candidates.firstOrNull().orEmpty())
+        container.addView(UiStyle.muted(this, "Confidence: $confLabel. Review or edit before running:"))
+        container.addView(edit)
+        if (candidates.size > 1) {
+            container.addView(UiStyle.spacer(this, 0, 8))
+            container.addView(UiStyle.muted(this, "Tap an alternative:"))
+            candidates.take(4).forEachIndexed { idx, text ->
+                val score = scores?.getOrNull(idx)?.let { " (${Math.round(it * 100)}%)" } ?: ""
+                container.addView(UiStyle.secondaryButton(this, "$text$score") {
+                    edit.setText(text)
+                })
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Confirm voice command")
+            .setView(ScrollView(this).apply { addView(container) })
+            .setNegativeButton("Cancel") { _, _ -> setStatus("Voice command cancelled.") }
+            .setPositiveButton("Run") { _, _ ->
+                val chosen = edit.text.toString().trim()
+                if (chosen.isNotEmpty()) runCommand(chosen, fromVoice = true)
+            }
+            .show()
     }
 
     private fun stopRecognition() {

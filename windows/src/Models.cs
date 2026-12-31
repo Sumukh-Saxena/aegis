@@ -521,6 +521,14 @@ namespace Aegis.Windows
             SpeakingRate = 0;
             Volume = 85;
             CommunicationStyle = "Direct";
+            SpeechEngine = "sapi";
+            SpeechCulture = "";
+            SpeechMicrophoneName = "";
+            SpeechAutoExecuteConfidence = 0.65;
+            WhisperExecutablePath = "";
+            WhisperModelPath = "";
+            WhisperLanguage = "en";
+            LastRecognitionSummary = "";
             QuietStartMinute = 22 * 60;
             QuietEndMinute = 7 * 60;
             SpeakReminders = true;
@@ -562,6 +570,18 @@ namespace Aegis.Windows
         public int SpeakingRate { get; set; }
         public int Volume { get; set; }
         public string CommunicationStyle { get; set; }
+        /// <summary>sapi | whisper</summary>
+        public string SpeechEngine { get; set; }
+        /// <summary>Culture code (e.g. en-IN, en-GB, en-US) or empty for auto (prefers en-IN).</summary>
+        public string SpeechCulture { get; set; }
+        /// <summary>Selected microphone name or empty for system default.</summary>
+        public string SpeechMicrophoneName { get; set; }
+        /// <summary>Minimum confidence (0..1) required to auto-execute a voice command without confirmation.</summary>
+        public double SpeechAutoExecuteConfidence { get; set; }
+        public string WhisperExecutablePath { get; set; }
+        public string WhisperModelPath { get; set; }
+        public string WhisperLanguage { get; set; }
+        public string LastRecognitionSummary { get; set; }
         public int QuietStartMinute { get; set; }
         public int QuietEndMinute { get; set; }
         public bool SpeakReminders { get; set; }
@@ -619,6 +639,14 @@ namespace Aegis.Windows
             if (LastSyncError == null) LastSyncError = "";
             if (SyncPort <= 0 || SyncPort > 65535) SyncPort = 8765;
             if (VoiceName == null) VoiceName = "";
+            if (String.IsNullOrEmpty(SpeechEngine)) SpeechEngine = "sapi";
+            if (SpeechCulture == null) SpeechCulture = "";
+            if (SpeechMicrophoneName == null) SpeechMicrophoneName = "";
+            if (SpeechAutoExecuteConfidence < 0.0 || SpeechAutoExecuteConfidence > 1.0) SpeechAutoExecuteConfidence = 0.65;
+            if (WhisperExecutablePath == null) WhisperExecutablePath = "";
+            if (WhisperModelPath == null) WhisperModelPath = "";
+            if (String.IsNullOrEmpty(WhisperLanguage)) WhisperLanguage = "en";
+            if (LastRecognitionSummary == null) LastRecognitionSummary = "";
             if (LlmBaseUrl == null) LlmBaseUrl = "";
             if (LlmModel == null) LlmModel = "";
             if (GoogleClientId == null) GoogleClientId = "";

@@ -44,12 +44,20 @@ ColorOS aggressively kills background apps and delays alarms unless explicitly p
 ## 3. Voice Feature Setup
 
 ### Windows
-- **Speech recognition:** Settings → Time & language → Speech → ensure a speech language pack is installed. Settings → Privacy & security → Microphone → allow desktop apps to access the microphone.
+- **English (India) speech pack:** Open **Settings → Time & language → Speech** and install **English (India)** (`en-IN`) so Aegis auto-selects it (fallback order: `en-IN` → `en-GB` → `en-US` → first installed English recognizer). Also check **Settings → Privacy & security → Microphone** allows desktop apps.
+- **Microphone & recognition settings:** In Aegis → **Settings → Voice**, choose your **Recognition engine** (`sapi` or optional `whisper`), **Speech language**, **Microphone**, and **Auto-execute confidence (%)**. Press **Test mic (1.5s)** to verify your live input level bar.
+- **Low-confidence / uncertain handling:** Aegis never silently discards low-confidence speech or blindly executes uncertain state-changing commands. Instead, it displays the recognized transcript, confidence score, and alternative candidates in a confirmation dialog where you can edit or pick an alternate before running.
+- **Optional local Whisper CLI backend (for stronger Indian English accuracy):**
+  1. Download or build [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (`whisper-cli.exe` or `main.exe`).
+  2. Download a compact local GGML model (for example `ggml-base.en.bin` or `ggml-small.en.bin`). No model is bundled inside `Aegis.exe`.
+  3. In Aegis → **Settings → Voice**, switch **Recognition engine** to `whisper`, set **Whisper CLI exe**, **Whisper model .bin**, and **Whisper language** (`en`).
+  4. Because Whisper CLI does not emit calibrated per-word confidence scores, Aegis always asks you to confirm/edit Whisper transcripts before running commands.
 - **Speech output:** In Aegis → **Settings → Voice**, pick an installed voice, rate (`-10` to `+10`), volume (`0`–`100`), communication style (`Minimal`, `Professional`, `Direct`, `Strict`, `Calm`), and quiet hours (`HH:mm`). Click **Test voice** to verify.
 - **Mute awareness:** Speech is suppressed during quiet hours (for non-user-initiated reminders/briefings) and when Windows master waveform output is muted.
 
 ### Android
-- **On-device speech recognition:** Requires Android 12+ with an offline language pack downloaded (Settings → System / Additional settings → Keyboard & input → Google Voice Typing / On-device speech recognition → download English or your preferred language). Aegis **never** falls back to a network recognizer.
+- **On-device speech recognition:** Requires Android 12+ with an offline language pack downloaded (Settings → System / Additional settings → Keyboard & input → Google Voice Typing / On-device speech recognition → download **English (India)** or your preferred language). Aegis **never** falls back to a network recognizer.
+- **Confidence & troubleshooting:** Aegis displays the recognized transcript, confidence percentage, and alternative candidates. Low-confidence state-changing commands and unrecognized phrases open a confirmation/edit dialog instead of being discarded or auto-executed. Error messages translate Android error codes into plain troubleshooting advice.
 - **Offline TTS voices:** Settings → System → Text-to-speech output → install local voice data. Aegis skips voices flagged `KEY_FEATURE_NETWORK_SYNTHESIS`.
 - **Silent/Vibrate & Quiet Hours:** Spoken reminders and briefings are automatically suppressed when the phone is in silent/vibrate mode or during quiet hours.
 - **Wake-word:** Disabled by design; Aegis never records audio in the background.

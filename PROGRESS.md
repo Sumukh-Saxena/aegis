@@ -59,10 +59,23 @@ Last updated: 2026-12-31 (session 4 — Reliability, Intelligence & Autonomy Upg
   - Android `MainActivity.kt` / `EntityDialogs.kt`: added **+ Series** recurring series dialog on Tasks tab, **Adaptive** profile dialog on Insights tab, and **Auto-sync Google Calendar** settings.
 - [x] **Docs updated:** `docs/SETUP_GUIDE.md` updated with official Android `AuthorizationClient` setup (package `com.aegis.voice` + SHA-1 fingerprint) and decoupled background sync behavior.
 
+## Voice Recognition Fix (Session 4c)
+
+- [x] **Provider-independent Windows voice recognition (`windows/src/SpeechRecognition.cs`):**
+  - `ISpeechRecognitionProvider`, `SpeechRecognitionResult`, `SpeechCandidate`, `MicrophoneInfo`.
+  - `SpeechHardware` (built-in `winmm.dll`): microphone enumeration, 1.5 s level testing (peak/RMS), and 16 kHz mono WAV recording.
+  - `SapiRecognitionProvider`: prefers `en-IN` → `en-GB` → `en-US` → first installed English recognizer (or explicit user selection), loads both `AegisCommands` grammar and `DictationGrammar`, tunes silence/end-of-speech timeouts (`InitialSilenceTimeout = 8s`, `EndSilenceTimeout = 1.2s`, `EndSilenceTimeoutAmbiguous = 1.8s`), collects up to 5 alternates, never silently drops `SpeechRecognitionRejected` results, classifies errors (`microphone`, `language`, `recognition`, `timeout`, `cancelled`).
+  - `WhisperCliRecognitionProvider`: optional local `whisper.cpp` CLI backend (`whisper-cli.exe` / `main.exe`) with no bundled model; always requests confirmation because Whisper CLI has no calibrated confidence score.
+- [x] **Never discard or blindly execute uncertain speech:** Added `VoiceConfirmDialog` in `windows/src/Dialogs.cs` showing engine, language, microphone, confidence, editable transcript, and clickable alternative candidates. Updated `MainFormActions.cs` to save `LastRecognitionSummary`, show live mic level, and require confirmation whenever confidence is unknown or below `SpeechAutoExecuteConfidence` for state-changing commands (or when parsing returns `Unknown`).
+- [x] **Voice settings & diagnostics (`windows/src/SettingsForm.cs`, `Models.cs`):** Configurable recognition engine (`sapi`/`whisper`), language, microphone, **Test mic (1.5s)** with live level bar, auto-execute confidence threshold, Whisper paths/language, and diagnostics showing installed SAPI languages and last recognition result.
+- [x] **Android voice audit (`MainActivity.kt`):** Requests device English locale (or `en-IN` fallback), reads `CONFIDENCE_SCORES` and up to 5 alternatives, translates Android `SpeechRecognizer` error codes into plain troubleshooting messages, and opens a confirmation/edit/candidate dialog for low-confidence state-changing or unrecognized commands.
+- [x] **Docs updated:** `docs/SETUP_GUIDE.md` covers English (India) speech pack installation, mic level test, optional local Whisper CLI setup, and Android troubleshooting.
+- [x] **Local machine diagnostic:** Only `en-US` (`MS-1033-80-DESK`) is currently installed as a Windows SAPI recognizer on this PC; install `en-IN` in Windows Settings → Time & language → Speech or configure optional local Whisper CLI for stronger Indian English accuracy.
+
 ## Measured Deliverables
 
-- **Windows executable:** `D:\AEGIS\windows\bin\Aegis.exe` — **455,680 bytes** (~445 KB)
-- **Android debug APK:** `D:\AEGIS\android\app\build\outputs\apk\debug\app-debug.apk` — **3,504,745 bytes** (~3.34 MB, includes `play-services-auth:22.0.0`)
+- **Windows executable (verified build):** `D:\AEGIS\windows\bin\Aegis.new.exe` — **491,520 bytes** (~480 KB). Note: `D:\AEGIS\windows\bin\Aegis.exe` was locked by running PID 23908 during this build; close Aegis and replace/rebuild to overwrite `Aegis.exe`.
+- **Android debug APK:** `D:\AEGIS\android\app\build\outputs\apk\debug\app-debug.apk` — **3,848,688 bytes** (~3.67 MB, includes `play-services-auth:22.0.0`)
 
 ## Verification Results
 
