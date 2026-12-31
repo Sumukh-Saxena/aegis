@@ -13,6 +13,8 @@ namespace Aegis.Windows
     {
         private readonly object _gate = new object();
         private SpeechSynthesizer _synthesizer;
+        private Prompt _prompt;
+        private Action _onDone;
 
         public static string[] InstalledVoices()
         {
@@ -27,7 +29,7 @@ namespace Aegis.Windows
             }
         }
 
-        public void Speak(string message, DeviceSettings settings)
+        public void Speak(string message, DeviceSettings settings, Action onDone = null)
         {
             if (String.IsNullOrWhiteSpace(message) || settings == null || settings.Volume <= 0)
                 return;
@@ -42,8 +44,11 @@ namespace Aegis.Windows
                     SelectVoiceSafe(synthesizer, settings.VoiceName);
                     synthesizer.Rate = Math.Max(-10, Math.Min(10, settings.SpeakingRate));
                     synthesizer.Volume = Math.Max(0, Math.Min(100, settings.Volume));
+                    _prompt = null;
+                    _onDone = null;
                     synthesizer.SpeakAsyncCancelAll();
-                    synthesizer.SpeakAsync(text);
+                    _prompt = synthesizer.SpeakAsync(text);
+                    _onDone = onDone;
                 }
                 catch (Exception)
                 {
@@ -58,6 +63,8 @@ namespace Aegis.Windows
         {
             lock (_gate)
             {
+                _prompt = null;
+                _onDone = null;
                 if (_synthesizer == null) return;
                 try { _synthesizer.SpeakAsyncCancelAll(); }
                 catch (Exception) { DisposeSynthesizer(); }
@@ -75,6 +82,18 @@ namespace Aegis.Windows
             {
                 _synthesizer = new SpeechSynthesizer();
                 _synthesizer.SetOutputToDefaultAudioDevice();
+                _synthesizer.SpeakCompleted += delegate(object sender, SpeakCompletedEventArgs args)
+                {
+                    Action done;
+                    lock (_gate)
+                    {
+                        if (_prompt != args.Prompt) return;
+                        done = args.Cancelled || args.Error != null ? null : _onDone;
+                        _prompt = null;
+                        _onDone = null;
+                    }
+                    if (done != null) done();
+                };
             }
             return _synthesizer;
         }

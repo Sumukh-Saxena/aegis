@@ -8,6 +8,7 @@ import java.time.LocalDate
  * confirmation (NeedsConfirmation), and nothing is changed until Confirm(true) is called.
  */
 object CommandProcessor {
+    internal const val unknownHint = "I didn't understand that. Try: add task prepare lab report tomorrow; worked on lab report for 45 minutes; move lab report to Friday; or ask for help."
     private val CREATE_TASK_REGEX = Regex("""^(?<verb>add|create|remember|remind me to)\s+(?:a\s+)?(?:task\s+)?(?<body>.+)$""", RegexOption.IGNORE_CASE)
     private val PRIORITY_SUFFIX_REGEX = Regex("""\s+(?<p>critical|urgent|high|medium|normal|low)\s+priority$""", RegexOption.IGNORE_CASE)
     private val BANG_PRIORITY_REGEX = Regex("""\s+(?<p>!critical|!urgent|!high|!low)$""", RegexOption.IGNORE_CASE)
@@ -219,7 +220,7 @@ object CommandProcessor {
             return parseTaskBody(body, now, cmd)
         }
 
-        cmd.hint = "I didn't understand that. Try: add task prepare lab report tomorrow; worked on lab report for 45 minutes; move lab report to Friday; or ask for help."
+        cmd.hint = unknownHint
         return cmd
     }
 
@@ -504,6 +505,12 @@ object CommandProcessor {
 
     // ------------------------------------------------------------------ execution
 
+    private fun review(cmd: ParsedCommand, prompt: String) = CommandOutcome().apply {
+        needsConfirmation = true
+        pending = cmd
+        message = prompt
+    }
+
     internal fun success(message: String): CommandOutcome {
         val outcome = CommandOutcome()
         outcome.success = true
@@ -521,11 +528,15 @@ object CommandProcessor {
     fun execute(state: AegisState, cmd: ParsedCommand?, now: Long, source: String): CommandOutcome {
         if (cmd == null) return failure("I didn't understand that.")
         return when (cmd.intent) {
-            CommandIntent.CREATE_TASK -> applyCreateTask(state, cmd, now, source)
+            CommandIntent.CREATE_TASK -> if (cmd.reviewProposal) review(cmd, "Create task '" + cmd.title + "'" +
+                (if (cmd.dueAt > 0) ", due " + TimeUtil.formatDateTime(cmd.dueAt) else "") + "?")
+                else applyCreateTask(state, cmd, now, source)
             CommandIntent.CREATE_PROJECT -> applyCreateProject(state, cmd, now, source)
             CommandIntent.CREATE_GOAL -> applyCreateGoal(state, cmd, now, source)
-            CommandIntent.CREATE_EVENT -> applyCreateEvent(state, cmd, now, source)
-            CommandIntent.REMEMBER -> applyRemember(state, cmd, now, source)
+            CommandIntent.CREATE_EVENT -> if (cmd.reviewProposal) review(cmd, "Schedule '" + cmd.title + "' from " +
+                TimeUtil.formatDateTime(cmd.startAt) + " to " + TimeUtil.formatDateTime(cmd.endAt) + "?") else applyCreateEvent(state, cmd, now, source)
+            CommandIntent.REMEMBER -> if (cmd.reviewProposal) review(cmd, "Save this memory? " + cmd.text)
+                else applyRemember(state, cmd, now, source)
             CommandIntent.RECALL -> applyRecall(state, cmd)
             CommandIntent.BRIEFING -> applyBriefing(state, cmd, now)
             CommandIntent.FOCUS -> applyFocus(state, now)
@@ -544,6 +555,12 @@ object CommandProcessor {
             CommandIntent.SET_PRIORITY, CommandIntent.SET_ESTIMATE, CommandIntent.COMPLETE_PROJECT,
             CommandIntent.COMPLETE_GOAL -> resolveTaskOrEntity(state, cmd, now, source)
             CommandIntent.LOG_PROGRESS -> resolveLogProgress(state, cmd, now, source)
+            CommandIntent.PAUSE_SERIES -> {
+                val series = state.recurringSeries.filter { !it.deleted && !it.paused && normalizeQuery(it.title) == normalizeQuery(cmd.title) }.singleOrNull()
+                    ?: return failure("Specify one active recurring commitment by its exact title.")
+                cmd.targetId = series.id
+                review(cmd, "Pause recurrence for '" + series.title + "' until " + TimeUtil.formatDate(cmd.dueAt) + "?")
+            }
             CommandIntent.FORGET -> resolveForget(state, cmd, now, source)
             else -> failure(if (cmd.hint.isBlank()) "I didn't understand that. Try: add task prepare lab report tomorrow, or ask for help." else cmd.hint)
         }
@@ -641,7 +658,9 @@ object CommandProcessor {
             candidates = findActiveGoalMatches(state, cmd.title).map { CandidateRef("goal", it.id, it.title, describeGoal(it)) }
             if (candidates.isEmpty()) return failure("I couldn't find an active goal matching '" + cmd.title + "'.")
         } else {
-            candidates = findOpenTaskMatches(state, cmd.title).map { CandidateRef("task", it.id, it.title, describeTask(state, it, now)) }
+            candidates = findOpenTaskMatches(state, cmd.title)
+                .filter { !cmd.reviewProposal || normalizeQuery(it.title) == normalizeQuery(cmd.title) }
+                .map { CandidateRef("task", it.id, it.title, describeTask(state, it, now)) }
             if (candidates.isEmpty()) return failure("I couldn't find an open task matching '" + cmd.title + "'.")
         }
         if (candidates.size > 1) {
@@ -662,6 +681,7 @@ object CommandProcessor {
             candidates.add(CandidateRef("task", task.id, task.title, describeTask(state, task, now)))
         for (project in findActiveProjectMatches(state, cmd.title))
             candidates.add(CandidateRef("project", project.id, project.title, describeProject(project)))
+        if (cmd.reviewProposal) candidates.removeAll { normalizeQuery(it.title) != normalizeQuery(cmd.title) }
         if (candidates.isEmpty()) return failure("I couldn't find an open task or active project matching '" + cmd.title + "'.")
         if (candidates.size > 1) {
             val choice = CommandOutcome()
@@ -710,7 +730,12 @@ object CommandProcessor {
     }
 
     private fun resolveSingle(state: AegisState, cmd: ParsedCommand, candidate: CandidateRef, now: Long, source: String): CommandOutcome {
-        if (cmd.intent == CommandIntent.LOG_PROGRESS) return applyLogProgress(state, candidate, cmd.minutes, "", now, source)
+        if (cmd.intent == CommandIntent.LOG_PROGRESS) {
+            if (!cmd.reviewProposal) return applyLogProgress(state, candidate, cmd.minutes, "", now, source)
+            cmd.targetId = candidate.id
+            cmd.targetType = candidate.entityType
+            return review(cmd, "Log " + cmd.minutes + " minutes on " + candidate.entityType + " '" + candidate.title + "'?")
+        }
 
         if (cmd.intent == CommandIntent.SET_PRIORITY) {
             val task = state.tasks.firstOrNull { it.id == candidate.id && it.isOpen } ?: return failure("That task is no longer open.")
@@ -784,6 +809,29 @@ object CommandProcessor {
             cancelled.message = "Cancelled. No changes were made."
             return cancelled
         }
+        if (pending.reviewProposal) {
+            if (pending.dueAt > 0 && pending.dueAt <= now) return failure("That time has already passed.")
+            if (pending.intent == CommandIntent.CREATE_TASK) return applyCreateTask(state, pending, now, source)
+            if (pending.intent == CommandIntent.REMEMBER) return applyRemember(state, pending, now, source)
+            if (pending.intent == CommandIntent.CREATE_EVENT) {
+                if (pending.startAt <= now) return failure("That work block is in the past.")
+                if (state.events.any { !it.deleted && it.busy && it.startAt < pending.endAt && it.endAt > pending.startAt })
+                    return failure("That work block overlaps a busy calendar commitment.")
+                return applyCreateEvent(state, pending, now, source)
+            }
+            if (pending.intent == CommandIntent.PAUSE_SERIES) {
+                val series = state.recurringSeries.firstOrNull { it.id == pending.targetId && !it.deleted && !it.paused }
+                    ?: return failure("That recurrence is no longer available.")
+                if (state.projects.any { it.id == series.projectId && it.isActive && it.minWeeklyMinutes > 0 })
+                    return failure("That recurrence has protected time.")
+                series.paused = true
+                series.pausedUntil = pending.dueAt
+                series.updatedAt = now
+                return success("Paused new occurrences of '" + series.title + "' until " + TimeUtil.formatDate(pending.dueAt) + ".")
+            }
+            if (pending.intent == CommandIntent.LOG_PROGRESS)
+                return logManualProgress(state, pending.targetType, pending.targetId, pending.minutes, "", now, source)
+        }
         if (pending.intent == CommandIntent.COMPLETE_TASK) {
             val task = state.tasks.firstOrNull { it.id == pending.targetId && it.isOpen } ?: return failure("That task is no longer open.")
             task.status = "done"
@@ -803,6 +851,7 @@ object CommandProcessor {
         }
         if (pending.intent == CommandIntent.RESCHEDULE_TASK) {
             val task = state.tasks.firstOrNull { it.id == pending.targetId && it.isOpen } ?: return failure("That task is no longer open.")
+            if (pending.reviewProposal && (task.fixed || task.lockedStartAt > 0)) return failure("That task is locked to its schedule.")
             if (pending.dueAt <= 0) return failure("No new date was understood.")
             task.dueAt = pending.dueAt
             task.rescheduleCount++
@@ -908,7 +957,7 @@ object CommandProcessor {
         if (task.estimateMinutes > 0) message.append(", estimated ").append(task.estimateMinutes).append(" minutes")
         if (task.recurrence.isNotEmpty()) message.append(", repeats ").append(RecurrenceRules.describe(task.recurrence))
         message.append(".")
-        return success(message.toString())
+        return success(message.toString()).apply { taskId = task.id }
     }
 
     private fun applyCreateProject(state: AegisState, cmd: ParsedCommand, now: Long, source: String): CommandOutcome {

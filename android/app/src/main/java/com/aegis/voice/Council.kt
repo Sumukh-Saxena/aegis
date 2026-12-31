@@ -10,11 +10,11 @@ object CouncilEngine {
     const val REDUCE = "Reduce scope or delay"
     const val DECLINE = "Decline for now"
 
-    fun decide(state: AegisState, question: String?, now: Long, llm: LlmClient?, useLlm: Boolean): DecisionRecord {
+    fun decide(state: AegisState, question: String?, now: Long, llm: LlmClient?, useLlm: Boolean, privacy: DeviceSettings? = null): DecisionRecord {
         val record = decideLocal(state, question, now)
         if (useLlm && llm != null && llm.isConfigured) {
             try {
-                val prompt = "Question: " + question + "\n" + localContextSummary(state, now) +
+                val prompt = "Question: " + question + "\n" + AiAssistance.context(state, privacy, now) +
                     "\nGive a concise independent view: the main opportunity, the main risk, and what you would recommend. Do not invent facts about the user."
                 val reply = llm.complete("You are one advisor on a personal decision council. Be concise, direct and honest about uncertainty.", prompt, 300)
                 if (reply.isNotBlank()) {
@@ -185,19 +185,6 @@ object CouncilEngine {
             for (part in parts) if (part.trim().isNotEmpty()) options.add(part.trim())
         }
         return options
-    }
-
-    private fun localContextSummary(state: AegisState, now: Long): String {
-        val focus = FocusEngine.suggest(state, now)
-        val risks = RiskEngine.detectAll(state, now, 7)
-        val builder = StringBuilder()
-        builder.append("Local context: ").append(StateQuery.openTasks(state).size).append(" open tasks; ")
-            .append(state.projects.count { it.isActive }).append(" active projects; ")
-            .append(state.goals.count { it.isActive }).append(" active goals.")
-        val top = focus.task
-        if (focus.hasSuggestion && top != null) builder.append(" Top priority: ").append(top.title).append(".")
-        if (risks.isNotEmpty()) builder.append(" Warnings: ").append(risks.take(2).joinToString(" ") { it.detail })
-        return builder.toString()
     }
 
     fun formatDecision(record: DecisionRecord?): String {

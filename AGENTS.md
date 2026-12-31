@@ -21,7 +21,7 @@ Both apps share the **exact same v1 JSON schema** (`PascalCase` field names) and
 
 1. **No hardcoded timetable, courses, projects, or responsibilities** in application logic. Everything must come from user data and settings.
 2. **Offline-first & no mandatory paid APIs.** Core scheduling, briefings, voice, commands, memory, council, and behavioural analysis must work with zero network access and no LLM.
-3. **Explicit push-to-talk only.** Do not continuously listen to the microphone, do not transmit audio, and do not fall back to network speech recognizers on Android.
+3. **Explicit voice sessions only.** Default to on-device recognition. Transmit audio only to the selected transcription endpoint after the user enables remote transcription, and keep follow-up listening opt-in, bounded, and visible. Never fall back to a network recognizer automatically.
 4. **Preserve cross-language compatibility.** Any change to `AegisState` fields, `SyncCodec` crypto parameters (`PBKDF2-HMAC-SHA1 120000 / AES-256-CBC / HMAC-SHA256`), or `StateMerger` LWW semantics must be mirrored on both Windows and Android and pass the deterministic cross-language crypto vector test.
 5. **Privacy.** Never store window titles, notification texts, or message contents in activity records; only store app/process label and `focus` / `neutral` / `distraction` category. Keep secrets encrypted (DPAPI on Windows, Android Keystore AES-256/GCM on Android).
 6. **Keep `PROGRESS.md` updated** incrementally after each meaningful milestone.

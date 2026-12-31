@@ -17,14 +17,14 @@ namespace Aegis.Windows
         public const string Reduce = "Reduce scope or delay";
         public const string Decline = "Decline for now";
 
-        public static DecisionRecord Decide(AegisState state, string question, long now, LlmClient llm, bool useLlm)
+        public static DecisionRecord Decide(AegisState state, string question, long now, LlmClient llm, bool useLlm, DeviceSettings privacy = null)
         {
             DecisionRecord record = DecideLocal(state, question, now);
             if (useLlm && llm != null && llm.IsConfigured)
             {
                 try
                 {
-                    string prompt = "Question: " + question + Environment.NewLine + LocalContextSummary(state, now)
+                    string prompt = "Question: " + question + Environment.NewLine + AiAssistance.Context(state, privacy, now)
                         + Environment.NewLine + "Give a concise independent view: the main opportunity, the main risk, and what you would recommend. Do not invent facts about the user.";
                     string reply = llm.Complete("You are one advisor on a personal decision council. Be concise, direct and honest about uncertainty.", prompt, 300);
                     if (!String.IsNullOrWhiteSpace(reply))
@@ -240,19 +240,6 @@ namespace Aegis.Windows
                 }
             }
             return options;
-        }
-
-        private static string LocalContextSummary(AegisState state, long now)
-        {
-            FocusSuggestion focus = FocusEngine.Suggest(state, now);
-            List<RiskWarning> risks = RiskEngine.DetectAll(state, now, 7);
-            StringBuilder builder = new StringBuilder();
-            builder.Append("Local context: ").Append(StateQuery.OpenTasks(state).Count).Append(" open tasks; ")
-                .Append(state.Projects.Count(p => p.IsActive)).Append(" active projects; ")
-                .Append(state.Goals.Count(g => g.IsActive)).Append(" active goals.");
-            if (focus.HasSuggestion && focus.Task != null) builder.Append(" Top priority: ").Append(focus.Task.Title).Append(".");
-            if (risks.Count > 0) builder.Append(" Warnings: ").Append(String.Join(" ", risks.Take(2).Select(r => r.Detail).ToArray()));
-            return builder.ToString();
         }
 
         public static string FormatDecision(DecisionRecord record)

@@ -664,10 +664,34 @@ object EntityDialogs {
         container.addView(UiStyle.heading(activity, "Optional AI & Google Calendar", 15f))
         val llmEnabled = CheckBox(activity).apply { text = "Enable optional OpenAI-compatible AI"; isChecked = d.llmEnabled }
         val llmBaseUrl = UiStyle.textField(activity, "http://192.168.1.10:11434/v1", d.llmBaseUrl)
-        val llmModel = UiStyle.textField(activity, "llama3.1", d.llmModel)
-        val llmKey = UiStyle.textField(activity, "API key (blank for local Ollama)", sec.llmApiKey).apply {
+        val llmModel = UiStyle.textField(activity, "Model identifier", d.llmModel)
+        val llmKey = UiStyle.textField(activity, "API key (blank for local servers)", sec.llmApiKey).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
+        val minimal = CheckBox(activity).apply { text = "Minimal context"; isChecked = d.llmMinimalContext }
+        val shareTasks = CheckBox(activity).apply { text = "Share task details"; isChecked = d.llmShareTasks }
+        val shareCalendar = CheckBox(activity).apply { text = "Share calendar events"; isChecked = d.llmShareCalendar }
+        val shareMemories = CheckBox(activity).apply { text = "Share saved memories"; isChecked = d.llmShareMemories }
+        val shareBehavior = CheckBox(activity).apply { text = "Share recent work and activity totals"; isChecked = d.llmShareBehavior }
+        val sharing = listOf(shareTasks, shareCalendar, shareMemories, shareBehavior)
+        sharing.forEach { it.isEnabled = !minimal.isChecked }
+        minimal.setOnCheckedChangeListener { _, checked -> sharing.forEach { it.isEnabled = !checked } }
+        val budget = numField(d.llmDailyBudget)
+        llmBaseUrl.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                llmModel.text.clear()
+                llmKey.text.clear()
+                minimal.isChecked = true
+                sharing.forEach { it.isChecked = false }
+            }
+        })
+        val shareTranscript = CheckBox(activity).apply { text = "Allow the reasoning provider to receive voice transcripts"; isChecked = d.llmShareVoiceTranscript }
+        val shareHistory = CheckBox(activity).apply { text = "Include recent conversation turns"; isChecked = d.llmShareHistory }
+        val shareProjects = CheckBox(activity).apply { text = "Share project information with AI tools"; isChecked = d.llmShareProjects }
+        val nativeTools = CheckBox(activity).apply { text = "Use native function calling (compatible models)"; isChecked = d.llmNativeTools }
+        val streamAi = CheckBox(activity).apply { text = "Stream replies in structured JSON mode"; isChecked = d.llmStreaming }
         val councilLlm = CheckBox(activity).apply { text = "Add AI advisor voice to Council mode"; isChecked = d.councilUseLlm }
         val googleClientId = UiStyle.textField(activity, "Android/Desktop OAuth Client ID (optional for Play Services)", d.googleClientId)
         val googleClientSecret = UiStyle.textField(activity, "Client Secret (Desktop only; blank for Android)", sec.googleClientSecret).apply {
@@ -677,15 +701,166 @@ object EntityDialogs {
         val autoGoogleCheck = CheckBox(activity).apply { text = "Auto-sync Google Calendar in background"; isChecked = d.autoGoogleSyncEnabled }
         val googleInterval = numField(d.googleSyncIntervalMinutes)
         container.addView(llmEnabled)
-        addLabeled("LLM Base URL", llmBaseUrl)
+        container.addView(UiStyle.secondaryButton(activity, "Choose provider preset") {
+            val names = AiAssistance.presets.keys.toTypedArray()
+            AlertDialog.Builder(activity).setTitle("AI provider preset").setItems(names) { _, index ->
+                llmBaseUrl.setText(AiAssistance.presets.getValue(names[index]))
+                llmBaseUrl.requestFocus()
+            }.show()
+        })
+        addLabeled("Base URL", llmBaseUrl)
         addLabeled("LLM Model", llmModel)
         addLabeled("LLM API key (encrypted in Keystore)", llmKey)
+        val verification = UiStyle.muted(activity, "")
+        fun checkAiEndpoint(discover: Boolean) {
+            val url = llmBaseUrl.text.toString().trim()
+            val model = llmModel.text.toString().trim()
+            val key = llmKey.text.toString().trim()
+            val client = LlmClient(url, model, key)
+            verification.text = "Contacting the AI endpoint…"
+            Thread {
+                val result = runCatching {
+                    if (discover) client.discoverModels() else {
+                        client.testConnection()
+                        emptyList()
+                    }
+                }
+                activity.runOnUiThread {
+                    if (activity.isDestroyed || !verification.isAttachedToWindow) return@runOnUiThread
+                    if (url != llmBaseUrl.text.toString().trim() || key != llmKey.text.toString().trim()
+                        || model != llmModel.text.toString().trim()) {
+                        verification.text = "Settings changed. Run the check again."
+                        return@runOnUiThread
+                    }
+                    result.onSuccess { models ->
+                        verification.text = when {
+                            !discover -> "The selected model replied successfully."
+                            models.isEmpty() -> "No available models were returned. You can enter a model ID manually."
+                            else -> "Found " + models.size + " model IDs."
+                        }
+                        if (discover && models.isNotEmpty()) {
+                            AlertDialog.Builder(activity).setTitle("Select a model")
+                                .setItems(models.toTypedArray()) { _, index -> llmModel.setText(models[index]) }.show()
+                        }
+                    }.onFailure { verification.text = it.message ?: "Could not contact the AI endpoint." }
+                }
+            }.start()
+        }
+        container.addView(UiStyle.row(activity).apply {
+            addView(UiStyle.secondaryButton(activity, "Test connection") { checkAiEndpoint(false) })
+            addView(UiStyle.spacer(activity, 8))
+            addView(UiStyle.secondaryButton(activity, "Discover models") { checkAiEndpoint(true) })
+        })
+        container.addView(verification)
+        addLabeled("Daily AI request limit (0 pauses chat)", budget)
+        container.addView(minimal)
+        sharing.forEach { container.addView(it) }
+        listOf(shareTranscript, shareHistory, shareProjects, nativeTools, streamAi).forEach { container.addView(it) }
         container.addView(councilLlm)
+        container.addView(UiStyle.muted(activity, "AI receives the current message and local date. Turn off Minimal context to share selected app data. The daily limit covers chat and the Council advisor. Connection tests send a fixed message. Use HTTPS for hosted endpoints."))
         addLabeled("Google Client ID", googleClientId)
         addLabeled("Google Client Secret (encrypted)", googleClientSecret)
         addLabeled("Google Calendar ID", googleCalId)
         container.addView(autoGoogleCheck)
         addLabeled("Google sync interval (minutes)", googleInterval)
+
+        container.addView(UiStyle.heading(activity, "Speech transcription", 15f))
+        val remoteSpeech = CheckBox(activity).apply {
+            text = "Send push-to-talk audio to the selected transcription endpoint"
+            isChecked = d.transcriptionEnabled
+        }
+        val reuseGroq = CheckBox(activity).apply { text = "Reuse the Groq conversation key for Groq transcription"; isChecked = d.transcriptionReuseGroqKey }
+        val speechUrl = UiStyle.textField(activity, "HTTPS transcription endpoint", d.transcriptionUrl)
+        val speechModel = UiStyle.textField(activity, "Transcription model", d.transcriptionModel)
+        val speechLanguage = UiStyle.textField(activity, "Blank for multilingual auto", d.transcriptionLanguage)
+        val vocabulary = UiStyle.textField(activity, "Technical terms and project names", d.transcriptionVocabulary)
+        val speechKey = UiStyle.textField(activity, "Transcription key", sec.transcriptionApiKey).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val recordingSeconds = numField(d.recordingSeconds)
+        val followUpSeconds = numField(d.followUpSeconds)
+        val speechBudget = numField(d.transcriptionDailyBudget)
+        val confidence = numField(d.nativeConfidencePercent)
+        speechUrl.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                speechKey.text.clear()
+                reuseGroq.isChecked = false
+            }
+        })
+        fun readTranscription(dev: DeviceSettings) = dev.apply {
+            transcriptionEnabled = remoteSpeech.isChecked
+            transcriptionUrl = speechUrl.text.toString().trim()
+            transcriptionModel = speechModel.text.toString().trim()
+            transcriptionLanguage = speechLanguage.text.toString().trim()
+            transcriptionVocabulary = vocabulary.text.toString().trim().take(600)
+            transcriptionReuseGroqKey = reuseGroq.isChecked
+            this.recordingSeconds = (recordingSeconds.text.toString().toIntOrNull() ?: 18).coerceIn(4, 45)
+            this.followUpSeconds = (followUpSeconds.text.toString().toIntOrNull() ?: 0).coerceIn(0, 15)
+            transcriptionDailyBudget = (speechBudget.text.toString().toIntOrNull() ?: 20).coerceIn(0, 10000)
+            nativeConfidencePercent = (confidence.text.toString().toIntOrNull() ?: 65).coerceIn(0, 100)
+            this.llmBaseUrl = llmBaseUrl.text.toString().trim()
+        }
+        fun testSecrets() = LocalSecrets().apply {
+            llmApiKey = llmKey.text.toString().trim()
+            transcriptionApiKey = speechKey.text.toString().trim()
+        }
+        container.addView(remoteSpeech)
+        container.addView(UiStyle.secondaryButton(activity, "Groq Whisper Large V3 Turbo") {
+            speechUrl.setText(Transcription.groqUrl)
+            speechModel.setText(Transcription.groqModel)
+            speechLanguage.text.clear()
+        })
+        addLabeled("Transcription HTTPS URL", speechUrl)
+        addLabeled("Transcription model", speechModel)
+        addLabeled("Language code (blank for auto)", speechLanguage)
+        addLabeled("Vocabulary hints sent with the recording", vocabulary)
+        addLabeled("Transcription key (encrypted)", speechKey)
+        container.addView(reuseGroq)
+        addLabeled("Daily transcription request limit", speechBudget)
+        addLabeled("Recording limit in seconds", recordingSeconds)
+        addLabeled("One follow-up capture in seconds (0 off)", followUpSeconds)
+        addLabeled("Review native transcripts below confidence %", confidence)
+        val micTestLabel = UiStyle.muted(activity, "")
+        var micTest: RemoteSpeech? = null
+        container.addView(UiStyle.secondaryButton(activity, "Start or cancel microphone test") {
+            micTest?.let {
+                it.stop()
+                micTest = null
+                micTestLabel.text = "Microphone test cancelled."
+                return@secondaryButton
+            }
+            if (activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                micTestLabel.text = "Grant microphone permission in Android app settings before testing."
+                return@secondaryButton
+            }
+            val settings = readTranscription(d.copy())
+            if (!settings.transcriptionEnabled || !Transcription.isEndpoint(settings.transcriptionUrl) || settings.transcriptionModel.isBlank()) {
+                micTestLabel.text = "Enable remote transcription and enter its HTTPS URL and model."
+                return@secondaryButton
+            }
+            val key = try { Transcription.resolveKey(settings, testSecrets()) } catch (e: IllegalStateException) {
+                micTestLabel.text = e.message
+                return@secondaryButton
+            }
+            lateinit var provider: RemoteSpeech
+            provider = RemoteSpeech(settings, key, { status ->
+                activity.runOnUiThread { if (micTest === provider) micTestLabel.text = status }
+            }) { result, latency, _ ->
+                activity.runOnUiThread {
+                    if (micTest === provider) {
+                        micTest = null
+                        micTestLabel.text = result.fold({ "Test transcript (" + latency + " ms): " + it }, { it.message.orEmpty() })
+                    }
+                }
+            }
+            micTest = provider
+            micTestLabel.text = "Microphone on. This test sends audio to the selected transcription endpoint."
+            provider.startSingleShot({}, {}, {})
+        })
+        container.addView(micTestLabel)
+        container.addView(UiStyle.muted(activity, "Audio is sent only during an enabled voice session or an explicit microphone test. Aegis keeps the recording in memory. Synthesis uses the installed offline voice chosen above."))
 
         // Sync & Backup
         container.addView(UiStyle.heading(activity, "Sync & Encrypted Backup", 15f))
@@ -728,6 +903,20 @@ object EntityDialogs {
                     val qs = TimeUtil.parseHhMm(quietStart.text.toString()) ?: throw IllegalArgumentException("Quiet start must be HH:mm")
                     val qe = TimeUtil.parseHhMm(quietEnd.text.toString()) ?: throw IllegalArgumentException("Quiet end must be HH:mm")
 
+                    val aiUrl = llmBaseUrl.text.toString().trim()
+                    val aiModel = llmModel.text.toString().trim()
+                    val aiBudget = budget.text.toString().toIntOrNull()?.takeIf { it in 0..10000 }
+                        ?: throw IllegalArgumentException("Enter a daily AI limit from 0 to 10000.")
+                    if (llmEnabled.isChecked && (!LlmClient.isValidEndpoint(aiUrl) || aiModel.isEmpty()))
+                        throw IllegalArgumentException("Enter a valid AI base URL and model to enable optional AI.")
+                    val speechSettings = readTranscription(d.copy())
+                    if (speechSettings.transcriptionEnabled) {
+                        require(Transcription.isEndpoint(speechSettings.transcriptionUrl) && speechSettings.transcriptionModel.isNotBlank()) {
+                            "Enter a valid HTTPS transcription URL and model."
+                        }
+                        Transcription.resolveKey(speechSettings, testSecrets())
+                    }
+
                     app.withState { store ->
                         val shared = store.state.settings
                         shared.userName = userName.text.toString().trim()
@@ -761,8 +950,20 @@ object EntityDialogs {
                         dev.quietEndMinute = qe
                         dev.speakReminders = speakRem.isChecked
                         dev.llmEnabled = llmEnabled.isChecked
-                        dev.llmBaseUrl = llmBaseUrl.text.toString().trim()
-                        dev.llmModel = llmModel.text.toString().trim()
+                        dev.llmBaseUrl = aiUrl
+                        dev.llmModel = aiModel
+                        dev.llmDailyBudget = aiBudget
+                        dev.llmMinimalContext = minimal.isChecked
+                        dev.llmShareTasks = shareTasks.isChecked
+                        dev.llmShareCalendar = shareCalendar.isChecked
+                        dev.llmShareMemories = shareMemories.isChecked
+                        dev.llmShareBehavior = shareBehavior.isChecked
+                        dev.llmShareVoiceTranscript = shareTranscript.isChecked
+                        dev.llmShareHistory = shareHistory.isChecked
+                        dev.llmShareProjects = shareProjects.isChecked
+                        dev.llmNativeTools = nativeTools.isChecked
+                        dev.llmStreaming = streamAi.isChecked
+                        readTranscription(dev)
                         dev.councilUseLlm = councilLlm.isChecked
                         dev.googleClientId = googleClientId.text.toString().trim()
                         dev.googleCalendarId = googleCalId.text.toString().trim().ifEmpty { "primary" }
@@ -776,6 +977,7 @@ object EntityDialogs {
 
                         val secret = store.secrets
                         secret.llmApiKey = llmKey.text.toString()
+                        secret.transcriptionApiKey = speechKey.text.toString().trim()
                         secret.googleClientSecret = googleClientSecret.text.toString()
                         secret.syncPassphrase = syncPass.text.toString()
 
@@ -788,6 +990,7 @@ object EntityDialogs {
                     UiStyle.info(activity, "Settings not saved", exception.message ?: "Check your inputs.")
                 }
             }
+            .setOnDismissListener { micTest?.stop(); micTest = null }
             .show()
     }
 }

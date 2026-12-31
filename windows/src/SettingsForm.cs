@@ -66,7 +66,32 @@ namespace Aegis.Windows
         // AI & Google
         private readonly CheckBox _llmEnabled = new CheckBox();
         private readonly TextBox _llmBaseUrl = new TextBox();
-        private readonly TextBox _llmModel = new TextBox();
+        private readonly ComboBox _llmModel = new ComboBox();
+        private readonly ComboBox _llmProvider = new ComboBox();
+        private readonly NumericUpDown _llmBudget = new NumericUpDown();
+        private readonly CheckBox _llmMinimal = new CheckBox { Text = "Minimal context", AutoSize = true };
+        private readonly CheckBox _llmTasks = new CheckBox { Text = "Share task details", AutoSize = true };
+        private readonly CheckBox _llmCalendar = new CheckBox { Text = "Share calendar events", AutoSize = true };
+        private readonly CheckBox _llmMemories = new CheckBox { Text = "Share saved memories", AutoSize = true };
+        private readonly CheckBox _llmBehavior = new CheckBox { Text = "Share recent work and activity totals", AutoSize = true };
+        private bool _loadingAi;
+        private readonly CheckBox _remoteSpeech = new CheckBox { Text = "Send push-to-talk audio to the selected transcription endpoint", AutoSize = true };
+        private readonly CheckBox _reuseGroq = new CheckBox { Text = "Reuse the Groq conversation key for Groq transcription", AutoSize = true };
+        private readonly CheckBox _shareTranscript = new CheckBox { Text = "Allow the reasoning provider to receive voice transcripts", AutoSize = true };
+        private readonly CheckBox _shareHistory = new CheckBox { Text = "Include recent conversation turns", AutoSize = true };
+        private readonly CheckBox _shareProjects = new CheckBox { Text = "Share project information with AI tools", AutoSize = true };
+        private readonly CheckBox _nativeTools = new CheckBox { Text = "Use native function calling (compatible models)", AutoSize = true };
+        private readonly CheckBox _streamAi = new CheckBox { Text = "Stream replies in structured JSON mode", AutoSize = true };
+        private readonly TextBox _transcriptionUrl = new TextBox { Width = 430 };
+        private readonly TextBox _transcriptionModel = new TextBox { Width = 340 };
+        private readonly TextBox _transcriptionLanguage = new TextBox { Width = 140 };
+        private readonly TextBox _transcriptionVocabulary = new TextBox { Width = 430, MaxLength = 600 };
+        private readonly TextBox _transcriptionKey = new TextBox { Width = 340, UseSystemPasswordChar = true };
+        private readonly NumericUpDown _recordingSeconds = new NumericUpDown { Minimum = 4, Maximum = 45 };
+        private readonly NumericUpDown _followUpSeconds = new NumericUpDown { Minimum = 0, Maximum = 15 };
+        private readonly NumericUpDown _transcriptionBudget = new NumericUpDown { Maximum = 10000 };
+        private string _loadedTranscriptionUrl;
+        private RemoteSpeechRecognition _transcriptionTest;
         private readonly TextBox _llmApiKey = new TextBox();
         private readonly CheckBox _councilUseLlm = new CheckBox();
         private readonly TextBox _googleClientId = new TextBox();
@@ -111,6 +136,7 @@ namespace Aegis.Windows
             _tabs.TabPages.Add(BuildBriefingsTab());
             _tabs.TabPages.Add(BuildVoiceTab());
             _tabs.TabPages.Add(BuildAiTab());
+            _tabs.TabPages.Add(BuildTranscriptionTab());
             _tabs.TabPages.Add(BuildSyncTab());
 
             FlowLayoutPanel buttons = new FlowLayoutPanel();
@@ -418,6 +444,25 @@ namespace Aegis.Windows
             _llmEnabled.Text = "Enable optional AI assistance (OpenAI-compatible endpoint)";
             _llmEnabled.AutoSize = true;
             AddControl(table, _llmEnabled);
+            _llmProvider.DropDownStyle = ComboBoxStyle.DropDownList;
+            _llmProvider.Items.AddRange(AiAssistance.Presets.Select(preset => (object)preset.Key).ToArray());
+            _llmProvider.SelectionChangeCommitted += delegate
+            {
+                string url = AiAssistance.Presets[_llmProvider.SelectedIndex].Value;
+                if (url.Length > 0) _llmBaseUrl.Text = url;
+                else { _llmBaseUrl.Clear(); _llmBaseUrl.Focus(); }
+            };
+            _llmBaseUrl.TextChanged += delegate
+            {
+                if (_loadingAi) return;
+                _llmProvider.SelectedIndex = AiPresetIndex(_llmBaseUrl.Text);
+                _llmModel.Items.Clear();
+                _llmModel.Text = "";
+                _llmApiKey.Clear();
+                _llmMinimal.Checked = true;
+                foreach (CheckBox option in new[] { _llmTasks, _llmCalendar, _llmMemories, _llmBehavior }) option.Checked = false;
+            };
+            AddRow(table, "Provider preset", _llmProvider);
             _llmBaseUrl.Width = 340;
             AddRow(table, "Base URL", _llmBaseUrl);
             _llmModel.Width = 340;
@@ -425,10 +470,28 @@ namespace Aegis.Windows
             _llmApiKey.Width = 340;
             _llmApiKey.UseSystemPasswordChar = true;
             AddRow(table, "API key (leave empty for local servers)", _llmApiKey);
+            var test = new Button { Text = "Test connection", AutoSize = true };
+            var discover = new Button { Text = "Discover models", AutoSize = true };
+            var controls = new FlowLayoutPanel { AutoSize = true };
+            controls.Controls.AddRange(new Control[] { test, discover });
+            AddControl(table, controls);
+            test.Click += delegate { CheckAiEndpoint(false, test, discover); };
+            discover.Click += delegate { CheckAiEndpoint(true, test, discover); };
+            _llmBudget.Maximum = 10000;
+            AddRow(table, "Daily AI request limit (0 pauses chat)", _llmBudget);
+            AddControl(table, _llmMinimal);
+            _llmMinimal.CheckedChanged += delegate { UpdateAiPrivacy(); };
+            foreach (CheckBox option in new[] { _llmTasks, _llmCalendar, _llmMemories, _llmBehavior }) AddControl(table, option);
+            AddControl(table, _shareTranscript);
+            AddControl(table, _shareHistory);
+            AddControl(table, _shareProjects);
+            AddControl(table, _nativeTools);
+            AddControl(table, _streamAi);
+            AddHint(table, "AI receives the current message and local date. Turn off Minimal context to share selected app data. Connection tests send a fixed message using the selected model. Use HTTPS for hosted endpoints.");
             _councilUseLlm.Text = "Include the AI as one extra advisor in Council decisions";
             _councilUseLlm.AutoSize = true;
             AddControl(table, _councilUseLlm);
-            AddHint(table, "Optional only. Works with a local OpenAI-compatible server such as Ollama (http://localhost:11434/v1) or LM Studio (http://localhost:1234/v1); no paid service is required. The API key is stored in Windows DPAPI-encrypted secrets.dat and is never synced or exported. If the endpoint is unreachable, Aegis reports the error and all local features keep working.");
+            AddHint(table, "The API key is encrypted on this device. The daily limit covers chat and the Council advisor.");
             _googleClientId.Width = 340;
             AddRow(table, "Google OAuth client ID", _googleClientId);
             _googleClientSecret.Width = 340;
@@ -438,6 +501,152 @@ namespace Aegis.Windows
             AddRow(table, "Google calendar ID", _googleCalendarId);
             AddHint(table, "Google Calendar is read-only and optional. In Google Cloud Console: create a project, enable the Google Calendar API, configure the OAuth consent screen (add your own Google account as a test user), then create an OAuth client ID of type 'Desktop app'. Paste the client ID and secret here, save, then use Connect Google on the Calendar tab. A browser will open for consent; Aegis receives the redirect on 127.0.0.1. Only events from the last 7 days to the next 30 days are imported.");
             return page;
+        }
+
+        private TabPage BuildTranscriptionTab()
+        {
+            TabPage page = NewTab("Transcription");
+            TableLayoutPanel table = NewTable();
+            AddControl(table, _remoteSpeech);
+            var groq = new Button { Text = "Groq Whisper Large V3 Turbo", AutoSize = true };
+            groq.Click += delegate
+            {
+                _transcriptionUrl.Text = Transcription.GroqUrl;
+                _transcriptionModel.Text = Transcription.GroqModel;
+                _transcriptionLanguage.Clear();
+            };
+            AddControl(table, groq);
+            _transcriptionUrl.TextChanged += delegate
+            {
+                if (_loadedTranscriptionUrl == null || _transcriptionUrl.Text.Trim() == _loadedTranscriptionUrl) return;
+                _transcriptionKey.Clear();
+                _reuseGroq.Checked = false;
+                _loadedTranscriptionUrl = _transcriptionUrl.Text.Trim();
+            };
+            AddRow(table, "Transcription HTTPS URL", _transcriptionUrl);
+            AddRow(table, "Transcription model", _transcriptionModel);
+            AddRow(table, "Language code (blank for auto)", _transcriptionLanguage);
+            AddRow(table, "Vocabulary hints sent with the recording", _transcriptionVocabulary);
+            AddRow(table, "Transcription key", _transcriptionKey);
+            AddControl(table, _reuseGroq);
+            AddRow(table, "Daily transcription request limit", _transcriptionBudget);
+            AddRow(table, "Recording limit in seconds", _recordingSeconds);
+            AddRow(table, "One follow-up capture in seconds (0 off)", _followUpSeconds);
+            var test = new Button { Text = "Record and transcribe a test phrase", AutoSize = true };
+            AddControl(table, test);
+            test.Click += delegate { TestTranscription(test); };
+            AddHint(table, "Remote transcription sends the active microphone recording and vocabulary hints to the selected endpoint. Aegis keeps this audio in memory. Android and Windows can connect directly. The Voice tab controls local recognition and synthesis.");
+            FormClosed += delegate { if (_transcriptionTest != null) _transcriptionTest.Dispose(); };
+            return page;
+        }
+
+        private void ReadTranscriptionControls(DeviceSettings settings)
+        {
+            settings.TranscriptionEnabled = _remoteSpeech.Checked;
+            settings.TranscriptionUrl = _transcriptionUrl.Text.Trim();
+            settings.TranscriptionModel = _transcriptionModel.Text.Trim();
+            settings.TranscriptionLanguage = _transcriptionLanguage.Text.Trim();
+            settings.TranscriptionVocabulary = _transcriptionVocabulary.Text.Trim();
+            settings.TranscriptionReuseGroqKey = _reuseGroq.Checked;
+            settings.RecordingSeconds = (int)_recordingSeconds.Value;
+            settings.FollowUpSeconds = (int)_followUpSeconds.Value;
+            settings.TranscriptionDailyBudget = (int)_transcriptionBudget.Value;
+            settings.LlmBaseUrl = _llmBaseUrl.Text.Trim();
+        }
+
+        private void TestTranscription(Button button)
+        {
+            if (_transcriptionTest != null)
+            {
+                _transcriptionTest.Dispose();
+                _transcriptionTest = null;
+                button.Text = "Record and transcribe a test phrase";
+                return;
+            }
+            var settings = new DeviceSettings();
+            ReadTranscriptionControls(settings);
+            if (!settings.TranscriptionEnabled || !Transcription.IsEndpoint(settings.TranscriptionUrl) || settings.TranscriptionModel.Length == 0)
+            {
+                Ui.Info(this, "Enable remote transcription and enter its HTTPS URL and model before testing.");
+                return;
+            }
+            string key;
+            try
+            {
+                key = Transcription.ResolveKey(settings, new LocalSecrets { LlmApiKey = _llmApiKey.Text.Trim(),
+                    TranscriptionApiKey = _transcriptionKey.Text.Trim() });
+            }
+            catch (InvalidOperationException error) { Ui.Info(this, error.Message); return; }
+            settings.SpeechMicrophoneName = _speechMic.SelectedIndex > 0 ? Convert.ToString(_speechMic.SelectedItem) : "";
+            var test = new RemoteSpeechRecognition(key);
+            _transcriptionTest = test;
+            button.Text = "Cancel microphone test";
+            System.Media.SystemSounds.Asterisk.Play();
+            test.StartSingleShot(settings, null, null, result =>
+            {
+                try { BeginInvoke(new Action(delegate
+                {
+                    if (_transcriptionTest != test) return;
+                    _transcriptionTest = null;
+                    test.Dispose();
+                    button.Text = "Record and transcribe a test phrase";
+                    Ui.Info(this, result.HasError ? result.ErrorMessage : "Test transcript: " + result.Transcript);
+                })); } catch (InvalidOperationException) { }
+            });
+        }
+
+        private static int AiPresetIndex(string url)
+        {
+            return Math.Max(0, Array.FindIndex(AiAssistance.Presets, preset =>
+                String.Equals(preset.Value, url.Trim().TrimEnd('/'), StringComparison.OrdinalIgnoreCase)));
+        }
+
+        private void UpdateAiPrivacy()
+        {
+            foreach (CheckBox option in new[] { _llmTasks, _llmCalendar, _llmMemories, _llmBehavior })
+                option.Enabled = !_llmMinimal.Checked;
+        }
+
+        private void CheckAiEndpoint(bool discover, Button testButton, Button discoverButton)
+        {
+            string url = _llmBaseUrl.Text.Trim();
+            string model = _llmModel.Text.Trim();
+            string key = _llmApiKey.Text.Trim();
+            var client = new LlmClient(url, model, key);
+            testButton.Enabled = discoverButton.Enabled = false;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string[] found = null;
+                string error = null;
+                try
+                {
+                    if (discover) found = client.DiscoverModels();
+                    else client.TestConnection();
+                }
+                catch (Exception exception) { error = exception.Message; }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        testButton.Enabled = discoverButton.Enabled = true;
+                        if (url != _llmBaseUrl.Text.Trim() || key != _llmApiKey.Text.Trim()
+                            || (!discover && model != _llmModel.Text.Trim())) return;
+                        if (error != null) Ui.Info(this, error);
+                        else if (!discover) Ui.Info(this, "The selected model replied successfully.");
+                        else if (found.Length == 0) Ui.Info(this, "The endpoint returned no available models. You can enter a model ID manually.");
+                        else
+                        {
+                            string current = _llmModel.Text;
+                            _llmModel.Items.Clear();
+                            _llmModel.Items.AddRange(found);
+                            _llmModel.Text = current;
+                            _llmModel.Focus();
+                            _llmModel.DroppedDown = true;
+                        }
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
         }
 
         private TabPage BuildSyncTab()
@@ -538,10 +747,36 @@ namespace Aegis.Windows
             _whisperModel.Text = _device.WhisperModelPath ?? "";
             _whisperLang.Text = String.IsNullOrEmpty(_device.WhisperLanguage) ? "en" : _device.WhisperLanguage;
 
+            _loadingAi = true;
             _llmEnabled.Checked = _device.LlmEnabled;
             _llmBaseUrl.Text = _device.LlmBaseUrl ?? "";
             _llmModel.Text = _device.LlmModel ?? "";
             _llmApiKey.Text = _secrets.LlmApiKey ?? "";
+            _llmProvider.SelectedIndex = AiPresetIndex(_llmBaseUrl.Text);
+            _llmBudget.Value = Math.Max(0, Math.Min(10000, _device.LlmDailyBudget));
+            _llmMinimal.Checked = _device.LlmMinimalContext;
+            _llmTasks.Checked = _device.LlmShareTasks;
+            _llmCalendar.Checked = _device.LlmShareCalendar;
+            _llmMemories.Checked = _device.LlmShareMemories;
+            _llmBehavior.Checked = _device.LlmShareBehavior;
+            UpdateAiPrivacy();
+            _loadingAi = false;
+            _shareTranscript.Checked = _device.LlmShareVoiceTranscript;
+            _shareHistory.Checked = _device.LlmShareHistory;
+            _shareProjects.Checked = _device.LlmShareProjects;
+            _nativeTools.Checked = _device.LlmNativeTools;
+            _streamAi.Checked = _device.LlmStreaming;
+            _remoteSpeech.Checked = _device.TranscriptionEnabled;
+            _transcriptionUrl.Text = _device.TranscriptionUrl ?? "";
+            _loadedTranscriptionUrl = _transcriptionUrl.Text.Trim();
+            _transcriptionModel.Text = _device.TranscriptionModel ?? "";
+            _transcriptionLanguage.Text = _device.TranscriptionLanguage ?? "";
+            _transcriptionVocabulary.Text = _device.TranscriptionVocabulary ?? "";
+            _transcriptionKey.Text = _secrets.TranscriptionApiKey ?? "";
+            _reuseGroq.Checked = _device.TranscriptionReuseGroqKey;
+            _recordingSeconds.Value = Math.Max(4, Math.Min(45, _device.RecordingSeconds));
+            _followUpSeconds.Value = Math.Max(0, Math.Min(15, _device.FollowUpSeconds));
+            _transcriptionBudget.Value = Math.Max(0, Math.Min(10000, _device.TranscriptionDailyBudget));
             _councilUseLlm.Checked = _device.CouncilUseLlm;
             _googleClientId.Text = _device.GoogleClientId ?? "";
             _googleClientSecret.Text = _secrets.GoogleClientSecret ?? "";
@@ -620,7 +855,7 @@ namespace Aegis.Windows
             if (_llmEnabled.Checked)
             {
                 string baseUrl = _llmBaseUrl.Text.Trim();
-                if (!baseUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !baseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                if (!LlmClient.IsValidEndpoint(baseUrl))
                 {
                     _tabs.SelectedIndex = 3;
                     Ui.Info(this, "The AI base URL must start with http:// or https:// (for example http://localhost:11434/v1).");
@@ -635,6 +870,24 @@ namespace Aegis.Windows
                     return false;
                 }
             }
+
+            ReadTranscriptionControls(_device);
+            if (_device.TranscriptionEnabled)
+            {
+                if (!Transcription.IsEndpoint(_device.TranscriptionUrl) || _device.TranscriptionModel.Length == 0)
+                {
+                    Ui.Info(this, "Enter a valid HTTPS transcription URL and model.");
+                    return false;
+                }
+                try { Transcription.ResolveKey(_device, new LocalSecrets { LlmApiKey = _llmApiKey.Text, TranscriptionApiKey = _transcriptionKey.Text }); }
+                catch (InvalidOperationException error) { Ui.Info(this, error.Message); return false; }
+            }
+            _device.LlmShareVoiceTranscript = _shareTranscript.Checked;
+            _device.LlmShareHistory = _shareHistory.Checked;
+            _device.LlmShareProjects = _shareProjects.Checked;
+            _device.LlmNativeTools = _nativeTools.Checked;
+            _device.LlmStreaming = _streamAi.Checked;
+            _secrets.TranscriptionApiKey = _transcriptionKey.Text.Trim();
 
             _settings.UserName = _userName.Text.Trim();
             _settings.DailyCapacityMinutes = (int)_dailyCapacity.Value;
@@ -694,10 +947,16 @@ namespace Aegis.Windows
             _device.SpeechAutoExecuteConfidence = ((double)_autoExecConfidence.Value) / 100.0;
             _device.WhisperExecutablePath = _whisperExe.Text.Trim();
             _device.WhisperModelPath = _whisperModel.Text.Trim();
-            _device.WhisperLanguage = String.IsNullOrWhiteSpace(_whisperLang.Text) ? "en" : _whisperLang.Text.Trim();
+            _device.WhisperLanguage = String.IsNullOrWhiteSpace(_whisperLang.Text) ? "auto" : _whisperLang.Text.Trim();
             _device.LlmEnabled = _llmEnabled.Checked;
             _device.LlmBaseUrl = _llmBaseUrl.Text.Trim();
             _device.LlmModel = _llmModel.Text.Trim();
+            _device.LlmDailyBudget = (int)_llmBudget.Value;
+            _device.LlmMinimalContext = _llmMinimal.Checked;
+            _device.LlmShareTasks = _llmTasks.Checked;
+            _device.LlmShareCalendar = _llmCalendar.Checked;
+            _device.LlmShareMemories = _llmMemories.Checked;
+            _device.LlmShareBehavior = _llmBehavior.Checked;
             _device.CouncilUseLlm = _councilUseLlm.Checked;
             _device.GoogleClientId = _googleClientId.Text.Trim();
             _device.GoogleCalendarId = String.IsNullOrWhiteSpace(_googleCalendarId.Text) ? "primary" : _googleCalendarId.Text.Trim();
@@ -722,6 +981,10 @@ namespace Aegis.Windows
             lock (_stateGate)
             {
                 _store.State.Settings = _settings;
+                _device.TranscriptionBudgetDate = _store.Device.TranscriptionBudgetDate;
+                _device.TranscriptionRequestsToday = _store.Device.TranscriptionRequestsToday;
+                _device.LlmBudgetDate = _store.Device.LlmBudgetDate;
+                _device.LlmRequestsToday = _store.Device.LlmRequestsToday;
                 _store.Device = _device;
                 _store.Secrets = _secrets;
                 _store.SaveAll();

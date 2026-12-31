@@ -48,8 +48,25 @@ class MainActivity : Activity() {
     private lateinit var app: AegisApp
     private lateinit var speech: AndroidSpeechService
     private val worker = Executors.newSingleThreadExecutor()
+    private val dialogueWorker = Executors.newFixedThreadPool(2)
     private val transcript = mutableListOf<Triple<String, String, Int>>()
-    private val conversation = mutableListOf<ConversationMessage>()
+    private val conversation = ConversationSession()
+    @Volatile private var conversationTurn = 0
+    private val dialogueHistory = mutableListOf<DialogueMessage>()
+    private var remoteSpeech: RemoteSpeech? = null
+    private var followUpArmed = false
+    private var voiceStarting = false
+    private var voiceCapture = "Microphone off."
+    private var voiceProvider = ""
+    private var voiceMicrophone = "System default"
+    private var voiceTranscript = ""
+    private var voiceIntent = ""
+    private var voiceTools = ""
+    private var voiceError = ""
+    private var transcriptionMs = 0L
+    private var reasoningMs = 0L
+    private var tone: android.media.ToneGenerator? = null
+    private var lastSpokenReply = ""
 
     private lateinit var tabBar: LinearLayout
     private lateinit var contentContainer: LinearLayout
@@ -95,10 +112,20 @@ class MainActivity : Activity() {
         if (currentTab == Tab.ACTIVITY) renderCurrentTab()
     }
 
+    override fun onStop() {
+        conversationTurn++
+        followUpArmed = false
+        stopRecognition()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         app.onSyncStatusChanged = null
         stopRecognition()
+        tone?.release()
         speech.shutdown()
+        conversationTurn++
+        dialogueWorker.shutdownNow()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -128,6 +155,9 @@ class MainActivity : Activity() {
         header.addView(UiStyle.primaryButton(this, "Speak") { requestVoiceInput() })
         header.addView(UiStyle.spacer(this, 6))
         header.addView(UiStyle.secondaryButton(this, "Quiet") {
+            conversationTurn++
+            followUpArmed = false
+            stopRecognition()
             speech.stop()
             setStatus("Speech stopped.")
         })
@@ -290,6 +320,18 @@ class MainActivity : Activity() {
         // Quick actions strip
         val actionsScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val actionsRow = UiStyle.row(this)
+        actionsRow.addView(UiStyle.secondaryButton(this, "Read reply") { speakConversation(lastSpokenReply) })
+        actionsRow.addView(UiStyle.spacer(this, 6))
+        actionsRow.addView(UiStyle.secondaryButton(this, "Voice diagnostics") { showVoiceDiagnostics() })
+        actionsRow.addView(UiStyle.spacer(this, 6))
+        actionsRow.addView(UiStyle.secondaryButton(this, "Edit transcript") {
+            if (voiceTranscript.isNotBlank()) {
+                stopRecognition()
+                followUpArmed = false
+                showVoiceConfirmDialog(listOf(voiceTranscript), null, voiceProvider)
+            }
+        })
+        actionsRow.addView(UiStyle.spacer(this, 6))
         actionsRow.addView(UiStyle.secondaryButton(this, "Morning") { showBriefing(BriefingKind.MORNING) })
         actionsRow.addView(UiStyle.spacer(this, 6))
         actionsRow.addView(UiStyle.secondaryButton(this, "Evening") { showBriefing(BriefingKind.EVENING) })
@@ -916,7 +958,7 @@ class MainActivity : Activity() {
             val q = qInput.text.toString().trim()
             if (q.isNotEmpty()) {
                 qInput.text.clear()
-                runCouncil(q)
+                runCouncil(q, fromVoice = false)
             }
         })
         councilButtons.addView(UiStyle.spacer(this, 8))
@@ -957,29 +999,30 @@ class MainActivity : Activity() {
         addTranscript(if (fromVoice) "You (voice)" else "You", text, UiStyle.MUTED)
         val now = TimeUtil.now()
         val source = if (fromVoice) "voice" else "typed"
-        val parsed = CommandProcessor.parse(text, now)
-
-        if (parsed.intent == CommandIntent.COUNCIL && parsed.query.isNotBlank()) {
-            runCouncil(parsed.query)
+        conversationTurn++
+        if (!fromVoice) { followUpArmed = false; stopRecognition() }
+        val key = text.trimEnd('.', '?', '!').lowercase(java.util.Locale.ROOT)
+        if (key == "repeat that" || key == "say that again") {
+            speakReply(lastSpokenReply, fromVoice)
             return
         }
-        val useLlm = app.withState { it.device.llmEnabled }
-        if (parsed.intent == CommandIntent.UNKNOWN && useLlm) {
-            val lower = text.lowercase()
-            val aiQ = when {
-                lower.startsWith("ask ai ") -> text.substring(7).trim()
-                lower.startsWith("ask aegis ") -> text.substring(10).trim()
-                text.endsWith("?") -> text
-                else -> null
-            }
-            if (!aiQ.isNullOrBlank()) {
-                askAi(aiQ, speakReply = fromVoice)
-                return
-            }
+        val device = app.withState { it.device.copy() }
+        val useLlm = device.llmEnabled && (!fromVoice || device.llmShareVoiceTranscript)
+        val parsed = if (key == "explain why" && (!useLlm || voiceIntent == CommandIntent.FOCUS.name)) ParsedCommand().apply { intent = CommandIntent.FOCUS }
+            else conversation.parse(text, now)
+        voiceIntent = parsed.intent.name
+        if (parsed.intent == CommandIntent.COUNCIL && parsed.query.isNotBlank() && (!fromVoice || useLlm)) {
+            runCouncil(parsed.query, fromVoice)
+            return
+        }
+        if (useLlm && !localFastPath(parsed, key) && !privateLocalRead(parsed, device)) {
+            voiceIntent = "Conversational AI"
+            askAi(AiAssistance.question(text), speakReply = fromVoice, offlineText = text)
+            return
         }
 
         val outcome = app.withState { store ->
-            val result = CommandProcessor.execute(store.state, parsed, now, source)
+            val result = conversation.execute(store.state, parsed, now, source)
             if (result.success && !result.needsChoice && !result.needsConfirmation) store.saveState()
             result
         }
@@ -987,11 +1030,14 @@ class MainActivity : Activity() {
     }
 
     private fun resolveOutcome(outcome: CommandOutcome, source: String, fromVoice: Boolean) {
+        val turn = conversationTurn
         if (outcome.needsChoice && outcome.pending != null) {
+            if (fromVoice) speakConversation(outcome.message)
             val labels = outcome.candidates.map { if (it.detail.isBlank()) it.title else "${it.title} (${it.detail})" }.toTypedArray()
             AlertDialog.Builder(this)
                 .setTitle(outcome.message.ifBlank { "Choose a match" })
                 .setItems(labels) { _, index ->
+                    if (turn != conversationTurn) return@setItems
                     val chosen = outcome.candidates[index]
                     val next = app.withState { store ->
                         val res = CommandProcessor.choose(store.state, outcome.pending!!, chosen.entityType, chosen.id, TimeUtil.now(), source)
@@ -1005,15 +1051,16 @@ class MainActivity : Activity() {
             return
         }
         if (outcome.needsConfirmation && outcome.pending != null) {
+            if (fromVoice) speakConversation(outcome.message)
             AlertDialog.Builder(this)
                 .setTitle("Confirm with Aegis")
                 .setMessage(outcome.message)
                 .setNegativeButton("Cancel") { _, _ ->
                     app.withState { store -> CommandProcessor.confirm(store.state, outcome.pending!!, false, TimeUtil.now(), source) }
-                    addTranscript("Aegis", "No change made.", UiStyle.MUTED)
-                    renderCurrentTab()
+                    presentOutcome(CommandProcessor.failure("No change made."), fromVoice)
                 }
                 .setPositiveButton("Confirm") { _, _ ->
+                    if (turn != conversationTurn) return@setPositiveButton
                     val finalOutcome = app.withState { store ->
                         val res = CommandProcessor.confirm(store.state, outcome.pending!!, true, TimeUtil.now(), source)
                         store.saveState()
@@ -1028,16 +1075,22 @@ class MainActivity : Activity() {
     }
 
     private fun presentOutcome(outcome: CommandOutcome, fromVoice: Boolean) {
-        if (outcome.stopSpeech) speech.stop()
+        if (outcome.stopSpeech) { followUpArmed = false; stopRecognition(); speech.stop() }
         if (outcome.success) app.rescheduleAll()
         addTranscript("Aegis", outcome.message, if (outcome.success) UiStyle.TEXT else UiStyle.DANGER)
         setStatus(outcome.message)
-        if (outcome.success && !outcome.stopSpeech) {
-            val device = app.withState { it.device.copy() }
-            if (outcome.briefing != null) speech.speak(outcome.briefing!!.spoken, device, userInitiated = true)
-            else if (fromVoice) speech.speak(outcome.message, device, userInitiated = true)
+        if (!outcome.stopSpeech) {
+            lastSpokenReply = outcome.briefing?.spoken ?: conversationSpeech(outcome.message)
+            if (outcome.briefing != null || fromVoice) speakReply(lastSpokenReply, fromVoice)
         }
         renderCurrentTab()
+    }
+
+    private fun conversationSpeech(message: String): String =
+        message.replace("• ", "").replace(" — ", ", ").replace("–", " to ").replace("**", "")
+
+    private fun speakConversation(text: String) {
+        if (recognizer == null && remoteSpeech == null) speech.speak(text, app.withState { it.device.copy() }, userInitiated = true)
     }
 
     private fun showBriefing(kind: BriefingKind) {
@@ -1050,85 +1103,151 @@ class MainActivity : Activity() {
         renderCurrentTab()
     }
 
-    private fun askAi(question: String, speakReply: Boolean) {
-        val messages = mutableListOf<ConversationMessage>()
-        val pair: Pair<DeviceSettings, LlmClient?> = app.withState { store ->
-            val dev = store.device.copy()
-            if (!dev.llmEnabled) {
-                dev to null
-            } else {
-                val client = LlmClient(dev.llmBaseUrl, dev.llmModel, store.secrets.llmApiKey)
-                messages.add(ConversationMessage("system", LlmClient.buildSystemPrompt(store.state, TimeUtil.now())))
-                conversation.takeLast(8).forEach { messages.add(it) }
-                messages.add(ConversationMessage("user", question))
-                dev to client
-            }
+    private fun privateLocalRead(parsed: ParsedCommand, device: DeviceSettings): Boolean =
+        parsed.intent == CommandIntent.CONVERSATION && when (parsed.range) {
+            "agenda", "free" -> device.llmMinimalContext || !device.llmShareCalendar
+            "workload" -> device.llmMinimalContext || !device.llmShareTasks
+            "neglect", "productivity" -> device.llmMinimalContext || !device.llmShareBehavior
+            else -> false
         }
-        val device = pair.first
-        val llm = pair.second
-        if (llm == null) {
-            addTranscript("Aegis", "Optional AI is off. Enable it in Settings (for example a local Ollama server).", UiStyle.WARN)
-            renderCurrentTab()
+
+    private fun readOnlyVoice(parsed: ParsedCommand): Boolean = parsed.intent in setOf(CommandIntent.BRIEFING,
+        CommandIntent.LIST_TASKS, CommandIntent.AGENDA, CommandIntent.FOCUS, CommandIntent.RECALL,
+        CommandIntent.HELP, CommandIntent.PAUSE, CommandIntent.CONVERSATION)
+
+    private fun localFastPath(parsed: ParsedCommand, text: String): Boolean =
+        parsed.intent in setOf(CommandIntent.HELP, CommandIntent.PAUSE, CommandIntent.COUNCIL, CommandIntent.RECALL,
+            CommandIntent.LIST_TASKS, CommandIntent.AGENDA, CommandIntent.FOCUS) ||
+            parsed.intent == CommandIntent.CONVERSATION && parsed.range in setOf("greeting", "clarify", "move") ||
+            text.startsWith("add task ")
+
+    private fun speakReply(text: String, fromVoice: Boolean) {
+        if (text.isBlank() || recognizer != null || remoteSpeech != null) return
+        val turn = conversationTurn
+        val followUp = fromVoice && followUpArmed
+        if (followUp) followUpArmed = false
+        val settings = app.withState { it.device.copy() }
+        speech.speak(text, settings, userInitiated = true, onSpoken = if (!followUp) null else { {
+            runOnUiThread {
+                if (!isDestroyed && hasWindowFocus() && turn == conversationTurn && settings.followUpSeconds >= 4)
+                    startVoiceCapture(followUp = true)
+            }
+        } })
+    }
+
+    private fun askAi(question: String, speakReply: Boolean, offlineText: String? = null) {
+        val turn = ++conversationTurn
+        val (llm, settings) = app.withState { store ->
+            LlmClient(store.device.llmBaseUrl, store.device.llmModel, store.secrets.llmApiKey) to store.device.copy()
+        }
+        if (!settings.llmEnabled || !llm.isConfigured) {
+            showAiUnavailable("Set an AI endpoint and model in Settings.", speakReply, offlineText)
             return
         }
-        setStatus("Asking optional AI (${llm.modelName})…")
-        worker.execute {
-            val result = try { Result.success(llm.chat(messages, 400)) } catch (e: Exception) { Result.failure(e) }
+        val snapshot = app.snapshotState()
+        val history = dialogueHistory.toList()
+        setStatus("Asking " + llm.modelName + "…")
+        dialogueWorker.execute {
+            val started = android.os.SystemClock.elapsedRealtime()
+            val result = runCatching {
+                llm.converse(snapshot, settings, question, history, reserve = {
+                    app.withState { store ->
+                        if (turn != conversationTurn || !store.device.llmEnabled || !AiAssistance.reserveRequest(store.device, TimeUtil.now())) false
+                        else { store.saveDevice(); true }
+                    }
+                }, active = { turn == conversationTurn }, onStreaming = {
+                    runOnUiThread { if (turn == conversationTurn && !isDestroyed) setStatus("AI reply is arriving…") }
+                })
+            }
             runOnUiThread {
-                if (isDestroyed) return@runOnUiThread
+                if (isDestroyed || turn != conversationTurn) return@runOnUiThread
+                reasoningMs = android.os.SystemClock.elapsedRealtime() - started
                 result.onSuccess { reply ->
-                    conversation.add(ConversationMessage("user", question))
-                    conversation.add(ConversationMessage("assistant", reply))
-                    while (conversation.size > 20) conversation.removeAt(0)
-                    addTranscript("Aegis (AI)", reply, UiStyle.SUCCESS)
-                    setStatus("AI reply received.")
-                    if (speakReply) speech.speak(reply, device, userInitiated = true)
+                    voiceTools = reply.tools
+                    val proposal = reply.proposal
+                    if (proposal == null) {
+                        rememberDialogue(settings, question, reply.text)
+                        addTranscript("Aegis (AI)", reply.text, UiStyle.SUCCESS)
+                        setStatus("AI reply received.")
+                        lastSpokenReply = conversationSpeech(reply.text)
+                        if (speakReply) speakReply(lastSpokenReply, true)
+                        renderCurrentTab()
+                    } else {
+                        voiceIntent = proposal.intent.name
+                        val outcome = app.withState { conversation.execute(it.state, proposal, TimeUtil.now(), "ai") }
+                        rememberDialogue(settings, question, "Aegis processed a proposed action locally.")
+                        resolveOutcome(outcome, "ai", speakReply)
+                    }
                 }.onFailure { err ->
-                    val msg = "Optional AI unavailable: ${err.message}. All local features still work."
-                    addTranscript("Aegis", msg, UiStyle.DANGER)
-                    setStatus(msg)
+                    val message = (err as? IllegalStateException)?.message ?: "The AI endpoint returned an unexpected response."
+                    voiceError = message
+                    showAiUnavailable(message, speakReply, offlineText)
                 }
-                renderCurrentTab()
             }
         }
     }
 
-    private fun runCouncil(question: String) {
-        val snapshot = app.snapshotState()
-        val (useLlm, llm) = app.withState { store ->
-            val use = store.device.llmEnabled && store.device.councilUseLlm
-            val client = if (use) LlmClient(store.device.llmBaseUrl, store.device.llmModel, store.secrets.llmApiKey) else null
-            use to client
+    private fun rememberDialogue(settings: DeviceSettings, question: String, answer: String) {
+        if (settings.llmMinimalContext || !settings.llmShareHistory) return
+        dialogueHistory.add(DialogueMessage("user", question.take(700)))
+        dialogueHistory.add(DialogueMessage("assistant", answer.take(700)))
+        while (dialogueHistory.size > 8) dialogueHistory.removeAt(0)
+    }
+
+    private fun showAiUnavailable(message: String, fromVoice: Boolean, offlineText: String?) {
+        if (offlineText != null) {
+            val now = TimeUtil.now()
+            val fallback = conversation.parse(offlineText, now)
+            if (localFastPath(fallback, "") || fallback.intent in setOf(CommandIntent.CONVERSATION, CommandIntent.BRIEFING)) {
+                val response = app.withState { conversation.execute(it.state, fallback, now, "offline") }
+                presentOutcome(response, fromVoice)
+                return
+            }
         }
-        if (!useLlm) {
+        presentOutcome(CommandProcessor.failure(message + " I can still help with your schedule and tasks offline."), fromVoice)
+    }
+
+    private fun runCouncil(question: String, fromVoice: Boolean) {
+        val (llm, privacy) = app.withState { store ->
+            val dev = store.device
+            val client = LlmClient(dev.llmBaseUrl, dev.llmModel, store.secrets.llmApiKey)
+            val use = dev.llmEnabled && dev.councilUseLlm && client.isConfigured && AiAssistance.reserveRequest(dev, TimeUtil.now())
+            if (use) store.saveDevice()
+            (if (use) client else null) to dev.copy()
+        }
+        if (llm == null) {
             val record = app.withState { store ->
                 val rec = CouncilEngine.decide(store.state, question, TimeUtil.now(), null, false)
                 store.saveState()
                 rec
             }
-            val text = CouncilEngine.formatDecision(record)
-            addTranscript("Aegis — Council", text, UiStyle.PRIMARY)
-            setStatus("Council saved: ${record.verdict}")
-            renderCurrentTab()
+            presentCouncil(record, fromVoice)
             return
         }
-        setStatus("Council gathering local voices + optional AI advisor…")
+        val snapshot = app.snapshotState()
+        setStatus("Council gathering local voices and the optional AI advisor…")
         worker.execute {
-            val record = CouncilEngine.decide(snapshot, question, TimeUtil.now(), llm, true)
+            val record = CouncilEngine.decide(snapshot, question, TimeUtil.now(), llm, true, privacy)
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 app.withState { store ->
                     if (store.state.decisions.none { it.id == record.id }) store.state.decisions.add(record)
                     store.saveState()
                 }
-                addTranscript("Aegis — Council", CouncilEngine.formatDecision(record), UiStyle.PRIMARY)
-                setStatus("Council saved: ${record.verdict}")
-                renderCurrentTab()
+                presentCouncil(record, fromVoice)
             }
         }
     }
 
-    // ------------------------------------------------------------------ Push to talk (on-device only)
+    private fun presentCouncil(record: DecisionRecord, fromVoice: Boolean) {
+        addTranscript("Aegis — Council", CouncilEngine.formatDecision(record), UiStyle.PRIMARY)
+        setStatus("Council saved: " + record.verdict)
+        lastSpokenReply = "The Council recommends " + record.verdict + "."
+        if (fromVoice) speakConversation(lastSpokenReply)
+        renderCurrentTab()
+    }
+
+    // ------------------------------------------------------------------ Voice capture
 
     private fun requestVoiceInput() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1136,12 +1255,114 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_PERMISSION)
             return
         }
-        startOfflineRecognition()
+        startVoiceCapture()
     }
 
-    private fun startOfflineRecognition() {
+    private fun startVoiceCapture(followUp: Boolean = false) {
+        conversationTurn++
+        if (recognizer != null || remoteSpeech != null || voiceStarting) {
+            followUpArmed = false
+            stopRecognition()
+            setStatus("Microphone off. Capture cancelled.")
+            return
+        }
+        val (settings, key) = try {
+            app.withState { store ->
+                val d = store.device
+                val secret = if (d.transcriptionEnabled) {
+                    check(Transcription.isEndpoint(d.transcriptionUrl) && d.transcriptionModel.isNotBlank()) {
+                        "Configure the remote transcription endpoint or select local recognition."
+                    }
+                    Transcription.resolveKey(d, store.secrets).also {
+                        check(Transcription.reserve(d, TimeUtil.now())) {
+                            "The daily transcription limit has been reached. Local recognition is available in Settings."
+                        }
+                        store.saveDevice()
+                    }
+                } else ""
+                d.copy() to secret
+            }
+        } catch (error: IllegalStateException) {
+            voiceError = error.message.orEmpty()
+            setStatus(voiceError)
+            return
+        }
+        followUpArmed = !followUp && settings.followUpSeconds >= 4
+        if (followUp) settings.recordingSeconds = settings.followUpSeconds.coerceIn(4, 15)
+        voiceError = ""
+        transcriptionMs = 0
+        reasoningMs = 0
+        voiceTools = ""
+        voiceProvider = if (settings.transcriptionEnabled) settings.transcriptionModel + " (remote)" else "Android on-device"
+        voiceCapture = "Microphone starting."
+        setStatus(voiceCapture)
+        speech.stop()
+        playVoiceCue()
+        val turn = conversationTurn
+        if (settings.transcriptionEnabled) {
+            lateinit var provider: RemoteSpeech
+            provider = RemoteSpeech(settings, key, { status ->
+                runOnUiThread { if (remoteSpeech === provider) { voiceCapture = status; setStatus(status) } }
+            }) { result, latency, mic ->
+                runOnUiThread {
+                    if (remoteSpeech !== provider || turn != conversationTurn || isDestroyed) return@runOnUiThread
+                    remoteSpeech = null
+                    voiceCapture = "Microphone off."
+                    voiceMicrophone = mic
+                    transcriptionMs = latency
+                    result.onSuccess {
+                        voiceTranscript = it
+                        val parsed = conversation.parse(it, TimeUtil.now())
+                        if (readOnlyVoice(parsed) || (settings.llmEnabled && settings.llmShareVoiceTranscript &&
+                                !localFastPath(parsed, it.lowercase(java.util.Locale.ROOT)))) runCommand(it, fromVoice = true)
+                        else showVoiceConfirmDialog(listOf(it), null, "Remote transcription")
+                    }.onFailure {
+                        voiceError = it.message ?: "Remote transcription failed."
+                        setStatus(voiceError)
+                    }
+                }
+            }
+            remoteSpeech = provider
+            val host = java.net.URI(settings.transcriptionUrl).host
+            window.decorView.postDelayed({
+                if (remoteSpeech === provider) {
+                    voiceCapture = "Microphone on. This session sends audio to $host."
+                    setStatus(voiceCapture)
+                    provider.startSingleShot({}, {}, {})
+                }
+            }, 180)
+        } else {
+            voiceStarting = true
+            window.decorView.postDelayed({
+                if (turn == conversationTurn && !isDestroyed && hasWindowFocus()) {
+                    voiceStarting = false
+                    startOfflineRecognition(settings)
+                } else if (turn == conversationTurn) voiceStarting = false
+            }, 180)
+        }
+    }
+
+    private fun playVoiceCue() {
+        runCatching {
+            val cue = tone ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 45).also { tone = it }
+            cue.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 130)
+        }
+    }
+
+    private fun showVoiceDiagnostics() {
+        UiStyle.info(this, "Voice diagnostics", voiceCapture + "\nMicrophone: " + voiceMicrophone +
+            "\nProvider: " + voiceProvider + "\nLatest transcript: " + voiceTranscript + "\nRecognition time: " + transcriptionMs +
+            " ms\nAI time: " + reasoningMs + " ms\nIntent: " + voiceIntent + "\nTools: " + voiceTools + "\nError: " + voiceError)
+    }
+
+    private fun startOfflineRecognition(settings: DeviceSettings) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             setStatus("On-device speech recognition requires Android 12 or later; network recognition is not used.")
+            return
+        }
+        if (recognizer != null) {
+            stopRecognition()
+            setStatus("Microphone off. Listening cancelled.")
             return
         }
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
@@ -1153,20 +1374,28 @@ class MainActivity : Activity() {
             stopRecognition()
             val sr = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
             recognizer = sr
+            val started = android.os.SystemClock.elapsedRealtime()
             sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) = setStatus("Listening once — microphone is on.")
+                override fun onReadyForSpeech(params: Bundle?) {
+                    if (recognizer === sr) { voiceCapture = "Microphone on. Listening on this device."; setStatus(voiceCapture) }
+                }
                 override fun onBeginningOfSpeech() = Unit
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
-                override fun onEndOfSpeech() = setStatus("Processing on this device…")
+                override fun onEndOfSpeech() {
+                    if (recognizer === sr) { voiceCapture = "Microphone off. Processing on this device."; setStatus(voiceCapture) }
+                }
                 override fun onError(error: Int) {
+                    if (recognizer !== sr) return
                     stopRecognition()
                     val detail = describeSpeechError(error)
+                    voiceError = detail
                     setStatus("Offline voice error ($error): $detail")
                     addTranscript("Aegis — voice", "Offline recognition stopped: $detail (code $error).", UiStyle.WARN)
                     renderCurrentTab()
                 }
                 override fun onResults(results: Bundle?) {
+                    if (recognizer !== sr) return
                     val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                     stopRecognition()
@@ -1177,12 +1406,12 @@ class MainActivity : Activity() {
                     }
                     val bestConf = scores?.firstOrNull() ?: -1f
                     val confLabel = if (bestConf >= 0f) "${Math.round(bestConf * 100)}%" else "n/a"
-                    val parsed = CommandProcessor.parse(best, TimeUtil.now())
-                    val isReadOnly = parsed.intent in setOf(
-                        CommandIntent.BRIEFING, CommandIntent.LIST_TASKS, CommandIntent.AGENDA,
-                        CommandIntent.FOCUS, CommandIntent.RECALL, CommandIntent.HELP, CommandIntent.PAUSE,
-                    )
-                    val uncertain = (bestConf in 0f..0.649f && !isReadOnly) || parsed.intent == CommandIntent.UNKNOWN
+                    transcriptionMs = android.os.SystemClock.elapsedRealtime() - started
+                    voiceTranscript = best
+                    val parsed = conversation.parse(best, TimeUtil.now())
+                    val isReadOnly = readOnlyVoice(parsed)
+                    val uncertain = (!isReadOnly && (!bestConf.isFinite() || bestConf < settings.nativeConfidencePercent.coerceIn(0, 100) / 100f)) ||
+                        (parsed.intent == CommandIntent.UNKNOWN && !settings.llmShareVoiceTranscript)
                     addTranscript("You (voice)", "Heard ($confLabel): $best" +
                         (if (candidates.size > 1) "\nAlternatives: " + candidates.drop(1).take(3).joinToString(" | ") else ""), UiStyle.MUTED)
                     if (uncertain) {
@@ -1205,6 +1434,17 @@ class MainActivity : Activity() {
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             }
             sr.startListening(intent)
+            window.decorView.postDelayed({
+                if (recognizer === sr) {
+                    runCatching { sr.stopListening() }
+                    window.decorView.postDelayed({
+                        if (recognizer === sr) {
+                            stopRecognition()
+                            setStatus("Microphone off. Recognition timed out.")
+                        }
+                    }, 3500)
+                }
+            }, settings.recordingSeconds.coerceIn(4, 45) * 1000L)
         } catch (exception: RuntimeException) {
             stopRecognition()
             setStatus("Could not start on-device recognizer: ${exception.message}")
@@ -1245,7 +1485,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Confirm voice command")
             .setView(ScrollView(this).apply { addView(container) })
-            .setNegativeButton("Cancel") { _, _ -> setStatus("Voice command cancelled.") }
+            .setNegativeButton("Cancel") { _, _ -> followUpArmed = false; setStatus("Voice command cancelled.") }
             .setPositiveButton("Run") { _, _ ->
                 val chosen = edit.text.toString().trim()
                 if (chosen.isNotEmpty()) runCommand(chosen, fromVoice = true)
@@ -1254,8 +1494,14 @@ class MainActivity : Activity() {
     }
 
     private fun stopRecognition() {
-        try { recognizer?.destroy() } catch (exception: Exception) { }
+        voiceStarting = false
+        val remote = remoteSpeech
+        remoteSpeech = null
+        remote?.stop()
+        voiceCapture = "Microphone off."
+        val active = recognizer
         recognizer = null
+        try { active?.destroy() } catch (exception: Exception) { }
     }
 
     // ------------------------------------------------------------------ Sync, Google, Backup & Import
@@ -1555,6 +1801,10 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ Settings & permissions
 
     private fun openSettings() {
+        conversationTurn++
+        dialogueHistory.clear()
+        followUpArmed = false
+        stopRecognition()
         EntityDialogs.showSettingsDialog(
             this,
             app,
@@ -1596,7 +1846,7 @@ class MainActivity : Activity() {
             setStatus("Permission denied; no microphone or notification action was started.")
             return
         }
-        if (action == ACTION_VOICE) startOfflineRecognition()
+        if (action == ACTION_VOICE) startVoiceCapture()
         if (action == ACTION_QUICK_NOTIFICATION) toggleQuickVoiceNotification()
     }
 

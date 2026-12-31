@@ -32,7 +32,7 @@ object DisabledWakeWord : WakeWordPort {
 
 interface SpeechSynthesizerPort {
     fun availableVoices(): List<String>
-    fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)? = null)
+    fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)? = null, onSpoken: (() -> Unit)? = null)
     fun stop()
     fun shutdown()
 }
@@ -45,12 +45,13 @@ interface SpeechSynthesizerPort {
 class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort {
     @Volatile private var ready: Boolean = false
     @Volatile private var localVoices: List<Voice> = emptyList()
+    @Volatile private var activeUtterance: String? = null
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { result ->
         if (result == TextToSpeech.SUCCESS) {
             ready = true
             localVoices = try {
                 tts.voices.orEmpty()
-                    .filterNot { it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS) }
+                    .filter(::isOfflineVoice)
                     .sortedBy { it.name }
             } catch (exception: Exception) {
                 emptyList()
@@ -67,7 +68,7 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
         return audio.ringerMode == AudioManager.RINGER_MODE_NORMAL
     }
 
-    override fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)?) {
+    override fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)?, onSpoken: (() -> Unit)?) {
         if (message.isBlank() || !ready || !canSpeak(device, userInitiated)) {
             onDone?.invoke()
             return
@@ -79,34 +80,53 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
         }
         try {
             val selected = localVoices.firstOrNull { it.name == device.voiceName }
-                ?: tts.defaultVoice?.takeUnless { it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS) }
+                ?: tts.defaultVoice?.takeIf(::isOfflineVoice)
                 ?: localVoices.firstOrNull()
             if (selected == null) {
                 onDone?.invoke()
                 return
             }
-            tts.voice = selected
+            if (tts.setVoice(selected) != TextToSpeech.SUCCESS) {
+                onDone?.invoke()
+                return
+            }
             tts.setSpeechRate(rateToMultiplier(device.speakingRate))
-            if (onDone != null) {
+            val utterance = "aegis-" + System.nanoTime()
+            activeUtterance = utterance
+            if (onDone != null || onSpoken != null) {
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) = Unit
-                    override fun onDone(utteranceId: String?) = onDone()
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != utterance || activeUtterance != utterance) return
+                        activeUtterance = null
+                        onDone?.invoke()
+                        onSpoken?.invoke()
+                    }
                     @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) = onDone()
-                    override fun onError(utteranceId: String?, errorCode: Int) = onDone()
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId == utterance && activeUtterance == utterance) {
+                            activeUtterance = null
+                            onDone?.invoke()
+                        }
+                    }
+                    override fun onError(utteranceId: String?, errorCode: Int) = onError(utteranceId)
                 })
             }
             val params = Bundle().apply {
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, device.volume / 100f)
             }
-            val code = tts.speak(styled, TextToSpeech.QUEUE_FLUSH, params, "aegis-${System.currentTimeMillis()}")
+            val code = tts.speak(styled, TextToSpeech.QUEUE_FLUSH, params, utterance)
             if (code == TextToSpeech.ERROR) onDone?.invoke()
         } catch (exception: RuntimeException) {
             onDone?.invoke()
         }
     }
 
+    private fun isOfflineVoice(voice: Voice): Boolean =
+        !voice.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS !in voice.features.orEmpty()
+
     override fun stop() {
+        activeUtterance = null
         if (!ready) return
         try { tts.stop() } catch (exception: Exception) { }
     }

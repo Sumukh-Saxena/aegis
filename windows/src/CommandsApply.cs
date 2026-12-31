@@ -67,7 +67,9 @@ namespace Aegis.Windows
             if (task.EstimateMinutes > 0) message.Append(", estimated ").Append(task.EstimateMinutes).Append(" minutes");
             if (task.Recurrence.Length > 0) message.Append(", repeats ").Append(RecurrenceRules.Describe(task.Recurrence));
             message.Append(".");
-            return Success(message.ToString());
+            CommandOutcome outcome = Success(message.ToString());
+            outcome.TaskId = task.Id;
+            return outcome;
         }
 
         private static CommandOutcome ApplyCreateProject(AegisState state, ParsedCommand cmd, long now, string source)

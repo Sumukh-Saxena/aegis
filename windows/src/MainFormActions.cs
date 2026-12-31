@@ -93,6 +93,8 @@ namespace Aegis.Windows
                 catch (Exception) { }
                 return;
             }
+            _followUpArmed = false;
+            CancelDialogue();
             try { StopRecognition(); }
             catch (Exception) { }
             try
@@ -163,6 +165,9 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         private void StopSpeech()
         {
+            _followUpArmed = false;
+            CancelDialogue();
+            StopRecognition();
             _speech.Stop();
             SetStatus("Speech stopped.");
         }
@@ -177,9 +182,9 @@ namespace Aegis.Windows
             return minute >= start || minute < end;
         }
 
-        private void Speak(string text, bool userInitiated)
+        private void Speak(string text, bool userInitiated, Action onDone = null)
         {
-            if (String.IsNullOrWhiteSpace(text)) return;
+            if (String.IsNullOrWhiteSpace(text) || _pttActive) return;
             DeviceSettings device = _store.Device;
             if (device == null) return;
             if (!userInitiated && IsQuietHours(TimeUtil.Now(), device)) return;
@@ -195,61 +200,108 @@ namespace Aegis.Windows
                 if (userInitiated) SetStatus("Speech suppressed: no active audio output device.");
                 return;
             }
-            try { _speech.Speak(text, device); }
+            try { _speech.Speak(text, device, onDone); }
             catch (Exception exception) { SetStatus("Speech output failed: " + exception.Message); }
         }
 
-        public void StartPushToTalk()
+        public void StartPushToTalk() { StartVoiceCapture(false); }
+
+        private void StartVoiceCapture(bool followUp)
         {
+            CancelDialogue();
             if (_pttActive)
             {
-                SetStatus("Already listening — stopping current capture.");
+                _followUpArmed = false;
                 StopRecognition();
+                SetStatus("Microphone off. Capture cancelled.");
                 return;
             }
-            DeviceSettings devCopy;
-            lock (_stateGate)
+            DeviceSettings settings;
+            ISpeechRecognitionProvider provider;
+            try
             {
-                devCopy = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(_store.Device));
-                devCopy.Normalize();
+                lock (_stateGate)
+                {
+                    settings = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(_store.Device));
+                    settings.Normalize();
+                    if (settings.TranscriptionEnabled)
+                    {
+                        if (!Transcription.IsEndpoint(settings.TranscriptionUrl) || String.IsNullOrWhiteSpace(settings.TranscriptionModel))
+                            throw new InvalidOperationException("Configure the remote transcription endpoint or select local recognition.");
+                        string key = Transcription.ResolveKey(settings, _store.Secrets);
+                        if (!Transcription.Reserve(_store.Device, TimeUtil.Now()))
+                            throw new InvalidOperationException("The daily remote transcription limit has been reached. Local recognition is available in Voice settings.");
+                        _store.SaveDevice();
+                        provider = new RemoteSpeechRecognition(key);
+                    }
+                    else provider = settings.SpeechEngine == "whisper"
+                        ? (ISpeechRecognitionProvider)new WhisperCliRecognitionProvider() : new SapiRecognitionProvider();
+                }
             }
-
-            ISpeechRecognitionProvider provider = String.Equals(devCopy.SpeechEngine, "whisper", StringComparison.OrdinalIgnoreCase)
-                ? (ISpeechRecognitionProvider)new WhisperCliRecognitionProvider()
-                : new SapiRecognitionProvider();
+            catch (InvalidOperationException error)
+            {
+                _voiceError = error.Message;
+                SetStatus(error.Message);
+                return;
+            }
+            _followUpArmed = !followUp && settings.FollowUpSeconds >= 4;
+            if (followUp) settings.RecordingSeconds = Math.Max(4, Math.Min(15, settings.FollowUpSeconds));
+            _speech.Stop();
+            System.Media.SystemSounds.Asterisk.Play();
             _recProvider = provider;
             _pttActive = true;
+            _voiceProvider = provider.Name;
+            _voiceMicrophone = String.IsNullOrWhiteSpace(settings.SpeechMicrophoneName) ? "System default" : settings.SpeechMicrophoneName;
+            _voiceCapture = "Microphone starting.";
+            _voiceError = "";
+            _voiceTranscriptionMs = _voiceLlmMs = 0;
+            _voiceTools = "";
+            SetStatus(_voiceCapture);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var limit = new System.Windows.Forms.Timer { Interval = Math.Max(4, Math.Min(45, settings.RecordingSeconds)) * 1000 };
+            limit.Tick += delegate
+            {
+                limit.Dispose();
+                if (_recProvider != provider || !(provider is SapiRecognitionProvider)) return;
+                ((SapiRecognitionProvider)provider).FinishCapture();
+            };
+            limit.Start();
+            provider.StartSingleShot(settings, null,
+                status => BeginVoiceUpdate(provider, delegate { _voiceCapture = status; SetStatus(status); }),
+                result => BeginVoiceUpdate(provider, delegate
+                {
+                    limit.Dispose();
+                    if (result.TranscriptionMilliseconds == 0) result.TranscriptionMilliseconds = watch.ElapsedMilliseconds;
+                    OnRecognitionResult(result, settings);
+                }));
+        }
 
-            int lastLevelShown = -1;
-            provider.StartSingleShot(
-                devCopy,
-                level =>
-                {
-                    if (Math.Abs(level - lastLevelShown) < 8) return;
-                    lastLevelShown = level;
-                    try
-                    {
-                        if (IsHandleCreated && !IsDisposed)
-                        {
-                            BeginInvoke(new Action(delegate
-                            {
-                                if (_pttActive)
-                                    SetStatus("Listening (" + devCopy.SpeechEngine + ") — mic level: " + level + "%");
-                            }));
-                        }
-                    }
-                    catch (Exception) { }
-                },
-                status => PostStatus(status),
-                result =>
-                {
-                    try
-                    {
-                        if (IsHandleCreated && !IsDisposed)
-                            BeginInvoke(new Action(delegate { OnRecognitionResult(result, devCopy); }));
-                    }
-                    catch (Exception) { }
-                });
+        private void BeginVoiceUpdate(ISpeechRecognitionProvider provider, Action update)
+        {
+            try { BeginInvoke(new Action(delegate { if (_recProvider == provider) update(); })); }
+            catch (InvalidOperationException) { }
+        }
+
+        private void EditVoiceTranscript()
+        {
+            if (String.IsNullOrWhiteSpace(_voiceTranscript)) return;
+            StopRecognition();
+            _followUpArmed = false;
+            var result = new SpeechRecognitionResult { Transcript = _voiceTranscript, Engine = _voiceProvider, ConfidenceUnknown = true };
+            string corrected;
+            if (VoiceConfirmDialog.Confirm(this, result, "Correct or continue from the latest transcript.", out corrected))
+                RunCommand(corrected, true);
+        }
+
+        private void ShowVoiceDiagnostics()
+        {
+            Ui.Info(this, _voiceCapture + Environment.NewLine + "Microphone: " + _voiceMicrophone
+                + Environment.NewLine + "Transcription provider: " + _voiceProvider
+                + Environment.NewLine + "Latest transcript: " + _voiceTranscript
+                + Environment.NewLine + "Recognition time: " + _voiceTranscriptionMs + " ms"
+                + Environment.NewLine + "AI time: " + _voiceLlmMs + " ms"
+                + Environment.NewLine + "Intent: " + _voiceIntent
+                + Environment.NewLine + "Tools: " + _voiceTools + Environment.NewLine + "Error: " + _voiceError);
         }
 
         private void OnRecognitionResult(SpeechRecognitionResult result, DeviceSettings settings)
@@ -257,7 +309,12 @@ namespace Aegis.Windows
             StopRecognition();
             if (result == null) return;
 
-            string summary = result.FormatSummary();
+            _voiceProvider = result.Engine;
+            _voiceMicrophone = result.Microphone;
+            _voiceTranscript = result.Transcript ?? "";
+            _voiceTranscriptionMs = result.TranscriptionMilliseconds;
+            _voiceError = result.ErrorMessage ?? "";
+            string summary = result.FormatSummary(false);
             lock (_stateGate)
             {
                 _store.Device.LastRecognitionSummary = summary;
@@ -290,8 +347,9 @@ namespace Aegis.Windows
             }
             AppendTranscript("You (voice)", heardInfo.ToString(), Color.DarkSlateGray);
 
-            ParsedCommand parsed = CommandProcessor.Parse(result.Transcript, TimeUtil.Now());
-            bool isReadOnly = parsed.Intent == CommandIntent.Briefing
+            ParsedCommand parsed = _conversation.Parse(result.Transcript, TimeUtil.Now());
+            bool isReadOnly = parsed.Intent == CommandIntent.Conversation
+                || parsed.Intent == CommandIntent.Briefing
                 || parsed.Intent == CommandIntent.ListTasks
                 || parsed.Intent == CommandIntent.Agenda
                 || parsed.Intent == CommandIntent.Focus
@@ -299,21 +357,25 @@ namespace Aegis.Windows
                 || parsed.Intent == CommandIntent.Help
                 || parsed.Intent == CommandIntent.Pause;
 
-            bool needsConfirm = result.ConfidenceUnknown
-                || (!isReadOnly && result.Confidence < settings.SpeechAutoExecuteConfidence)
-                || parsed.Intent == CommandIntent.Unknown;
+            bool isRemote = result.Engine == "Remote transcription";
+            bool modelReviewsActions = settings.LlmEnabled && settings.LlmShareVoiceTranscript
+                && !LocalFastPath(parsed, result.Transcript.ToLowerInvariant());
+            bool needsConfirm = (!isReadOnly && !modelReviewsActions
+                && (result.ConfidenceUnknown || result.Confidence < settings.SpeechAutoExecuteConfidence))
+                || (!isRemote && result.ConfidenceUnknown) || (parsed.Intent == CommandIntent.Unknown && !modelReviewsActions);
 
             string finalCommand = result.Transcript;
             if (needsConfirm)
             {
                 string reason = result.ConfidenceUnknown
-                    ? "Local Whisper does not report calibrated confidence scores. Review before running."
+                    ? "This provider did not report confidence. You can edit the transcript before continuing."
                     : (parsed.Intent == CommandIntent.Unknown
-                        ? "The transcript was not recognized as a direct command. You can edit it below."
+                        ? "Review what Aegis heard before continuing. Optional AI may receive the edited text."
                         : "Confidence is below your auto-execute threshold (" + ((int)Math.Round(settings.SpeechAutoExecuteConfidence * 100)) + "%). Review before changing data.");
                 if (!VoiceConfirmDialog.Confirm(this, result, reason, out finalCommand))
                 {
-                    SetStatus("Voice command cancelled. No changes made.");
+                    _followUpArmed = false;
+                    SetStatus("Voice command cancelled.");
                     return;
                 }
             }
@@ -326,6 +388,7 @@ namespace Aegis.Windows
             ISpeechRecognitionProvider provider = _recProvider;
             _recProvider = null;
             _pttActive = false;
+            _voiceCapture = "Microphone off.";
             if (provider != null)
             {
                 try { provider.Stop(); } catch (Exception) { }
@@ -343,7 +406,14 @@ namespace Aegis.Windows
             if (text.Length == 0) return;
             _input.Clear();
             AppendTranscript(fromVoice ? "You (voice)" : "You", text, Color.DarkSlateGray);
-            string lower = text.ToLowerInvariant();
+            CancelDialogue();
+            if (!fromVoice) { _followUpArmed = false; StopRecognition(); }
+            string spokenKey = text.TrimEnd('.', '?', '!').ToLowerInvariant();
+            if (spokenKey == "repeat that" || spokenKey == "say that again")
+            {
+                if (!String.IsNullOrWhiteSpace(_lastSpokenReply)) SpeakReply(_lastSpokenReply, fromVoice);
+                return;
+            }
             string source = fromVoice ? "voice" : "typed";
             CommandOutcome outcome = null;
             bool startAi = false;
@@ -353,46 +423,45 @@ namespace Aegis.Windows
             lock (_stateGate)
             {
                 long now = TimeUtil.Now();
-                ParsedCommand parsed = CommandProcessor.Parse(text, now);
-                if (parsed.Intent == CommandIntent.Council && _store.Device.LlmEnabled && _store.Device.CouncilUseLlm && !String.IsNullOrWhiteSpace(parsed.Query))
+                ParsedCommand parsed = _conversation.Parse(text, now);
+                if (spokenKey == "explain why" && (_voiceIntent == CommandIntent.Focus.ToString()
+                    || !_store.Device.LlmEnabled || (fromVoice && !_store.Device.LlmShareVoiceTranscript)))
+                    parsed = new ParsedCommand { Intent = CommandIntent.Focus };
+                _voiceIntent = parsed.Intent.ToString();
+                if (parsed.Intent == CommandIntent.Council && (!fromVoice || _store.Device.LlmShareVoiceTranscript) && _store.Device.LlmEnabled && _store.Device.CouncilUseLlm && !String.IsNullOrWhiteSpace(parsed.Query))
                 {
                     startCouncil = true;
                     question = parsed.Query;
                     councilSnapshot = SnapshotStateLocked(_store.State);
                 }
-                else if (parsed.Intent == CommandIntent.Unknown && _store.Device.LlmEnabled && AskAiQuestion(text, lower, out question))
+                else if (_store.Device.LlmEnabled && (!fromVoice || _store.Device.LlmShareVoiceTranscript)
+                    && !LocalFastPath(parsed, spokenKey) && !PrivateLocalRead(parsed, _store.Device))
                 {
                     startAi = true;
+                    question = AiAssistance.Question(text);
+                    _voiceIntent = "Conversational AI";
                 }
                 else
                 {
-                    outcome = FinishOutcomeLocked(CommandProcessor.Execute(_store.State, parsed, now, source), now, source);
+                    outcome = FinishOutcomeLocked(_conversation.Execute(_store.State, parsed, now, source), now, source, fromVoice);
                     _store.SaveState();
                 }
             }
-            if (startCouncil) { StartCouncilWithLlm(question, councilSnapshot); return; }
-            if (startAi) { StartAiQuestion(question, fromVoice); return; }
+            if (startCouncil) { StartCouncilWithLlm(question, councilSnapshot, fromVoice); return; }
+            if (startAi) { StartAiQuestion(question, fromVoice, text); return; }
             if (outcome != null) PresentOutcome(outcome, fromVoice);
             RefreshAll();
         }
 
-        /// <summary>Detects explicit "ask ai ..." / "ask aegis ..." questions or a plain question when AI is enabled.</summary>
-        private static bool AskAiQuestion(string text, string lower, out string question)
-        {
-            question = null;
-            if (lower.StartsWith("ask ai ", StringComparison.Ordinal)) question = text.Substring(7).Trim();
-            else if (lower.StartsWith("ask aegis ", StringComparison.Ordinal)) question = text.Substring(10).Trim();
-            else if (text.EndsWith("?", StringComparison.Ordinal) && !lower.StartsWith("council", StringComparison.Ordinal)) question = text;
-            return !String.IsNullOrWhiteSpace(question);
-        }
-
-        private CommandOutcome FinishOutcomeLocked(CommandOutcome outcome, long now, string source)
+        private CommandOutcome FinishOutcomeLocked(CommandOutcome outcome, long now, string source, bool fromVoice = false)
         {
             int guard = 0;
+            int turn = _conversationTurn;
             while (outcome.NeedsChoice && guard++ < 10)
             {
+                if (fromVoice) Speak(outcome.Message, true);
                 CandidateRef selected = ChoiceDialog.Pick(this, "Choose a match", outcome.Message, outcome.Candidates);
-                if (selected == null)
+                if (selected == null || turn != _conversationTurn)
                 {
                     outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, false, now, source);
                     break;
@@ -401,8 +470,9 @@ namespace Aegis.Windows
             }
             if (outcome.NeedsConfirmation && outcome.Pending != null)
             {
+                if (fromVoice) Speak(outcome.Message, true);
                 DialogResult answer = MessageBox.Show(this, outcome.Message, "Confirm with Aegis", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, answer == DialogResult.Yes, now, source);
+                outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, answer == DialogResult.Yes && turn == _conversationTurn, TimeUtil.Now(), source);
             }
             return outcome;
         }
@@ -410,15 +480,20 @@ namespace Aegis.Windows
         private void PresentOutcome(CommandOutcome outcome, bool userInitiatedVoice)
         {
             if (outcome == null) return;
-            if (outcome.StopSpeech) _speech.Stop();
+            if (outcome.StopSpeech) { _followUpArmed = false; _speech.Stop(); }
             string message = outcome.Message ?? "";
             AppendTranscript("Aegis", message, outcome.Success ? Color.Black : Color.Firebrick);
             SetStatus(message);
-            if (outcome.Success && !outcome.StopSpeech)
+            if (!outcome.StopSpeech)
             {
-                if (outcome.Briefing != null) Speak(outcome.Briefing.Spoken, true);
-                else if (userInitiatedVoice) Speak(message, true);
+                _lastSpokenReply = outcome.Briefing != null ? outcome.Briefing.Spoken : ConversationSpeech(message);
+                if (outcome.Briefing != null || userInitiatedVoice) SpeakReply(_lastSpokenReply, userInitiatedVoice);
             }
+        }
+
+        private static string ConversationSpeech(string message)
+        {
+            return (message ?? "").Replace("• ", "").Replace(" — ", ", ").Replace("–", " to ").Replace("**", "");
         }
 
         private void ShowOutcomeNoVoice(CommandOutcome outcome)
@@ -454,81 +529,178 @@ namespace Aegis.Windows
             StartAiQuestion(text, false);
         }
 
-        private void StartAiQuestion(string question, bool speakReply)
+        private static bool PrivateLocalRead(ParsedCommand parsed, DeviceSettings device)
         {
-            LlmClient llm;
-            string modelName;
-            List<ConversationMessage> messages = new List<ConversationMessage>();
-            lock (_stateGate)
+            if (parsed.Intent != CommandIntent.Conversation) return false;
+            switch (parsed.Range)
             {
-                if (!_store.Device.LlmEnabled)
-                {
-                    AppendTranscript("Aegis", "Optional AI assistance is not enabled.", Color.Firebrick);
-                    return;
-                }
-                llm = BuildLlmClientLocked();
-                modelName = llm.ModelName;
-                long now = TimeUtil.Now();
-                messages.Add(new ConversationMessage("system", LlmClient.BuildSystemPrompt(_store.State, now)));
-                foreach (ConversationMessage turn in _conversation.Skip(Math.Max(0, _conversation.Count - 8)))
-                    messages.Add(new ConversationMessage(turn.Role, turn.Content));
-                messages.Add(new ConversationMessage("user", question));
+                case "agenda": case "free": return device.LlmMinimalContext || !device.LlmShareCalendar;
+                case "workload": return device.LlmMinimalContext || !device.LlmShareTasks;
+                case "neglect": case "productivity": return device.LlmMinimalContext || !device.LlmShareBehavior;
+                default: return false;
             }
-            SetStatus("Asking the optional AI (" + modelName + ")...");
-            ThreadPool.QueueUserWorkItem(delegate
+        }
+
+        private static bool LocalFastPath(ParsedCommand parsed, string text)
+        {
+            return parsed.Intent == CommandIntent.Help || parsed.Intent == CommandIntent.Pause || parsed.Intent == CommandIntent.Council
+                || parsed.Intent == CommandIntent.Recall || parsed.Intent == CommandIntent.ListTasks
+                || parsed.Intent == CommandIntent.Agenda || parsed.Intent == CommandIntent.Focus
+                || parsed.Intent == CommandIntent.Conversation && (parsed.Range == "greeting" || parsed.Range == "clarify" || parsed.Range == "move")
+                || text.StartsWith("add task ", StringComparison.Ordinal);
+        }
+
+        private void CancelDialogue()
+        {
+            _conversationTurn++;
+            if (_dialogueCancellation != null) _dialogueCancellation.Cancel();
+            _dialogueCancellation = null;
+        }
+
+        private void SpeakReply(string text, bool fromVoice)
+        {
+            int turn = _conversationTurn;
+            bool followUp = fromVoice && _followUpArmed;
+            if (followUp) _followUpArmed = false;
+            Speak(text, true, !followUp ? (Action)null : delegate
             {
-                string reply = null;
-                string error = null;
-                try { reply = llm.Chat(messages, 400); }
-                catch (Exception exception) { error = exception.Message; }
-                try { BeginInvoke(new Action(delegate { OnAiReply(question, reply, error, speakReply); })); }
-                catch (Exception) { }
+                try { BeginInvoke(new Action(delegate
+                {
+                    if (turn == _conversationTurn && ContainsFocus && _store.Device.FollowUpSeconds >= 4) StartVoiceCapture(true);
+                })); } catch (InvalidOperationException) { }
             });
         }
 
-        private void OnAiReply(string question, string reply, string error, bool speakReply)
+        private void StartAiQuestion(string question, bool speakReply, string offlineText = null)
         {
-            if (IsDisposed) return;
-            if (error != null)
-            {
-                string message = "Optional AI unavailable: " + error + " All local features still work.";
-                SetStatus(message);
-                AppendTranscript("Aegis", message, Color.Firebrick);
-                if (speakReply) Speak("The optional AI is unavailable. All local features still work.", true);
-                RefreshAll();
-                return;
-            }
-            _conversation.Add(new ConversationMessage("user", question));
-            _conversation.Add(new ConversationMessage("assistant", reply));
-            while (_conversation.Count > 20) _conversation.RemoveAt(0);
-            AppendTranscript("Aegis (AI)", reply, Color.DarkGreen);
-            SetStatus("AI replied using the configured optional endpoint.");
-            if (speakReply) Speak(reply, true);
-            RefreshAll();
-        }
-
-        private void StartCouncilWithLlm(string question, AegisState snapshot)
-        {
+            CancelDialogue();
+            int turn = _conversationTurn;
+            var cancellation = new CancellationTokenSource();
+            _dialogueCancellation = cancellation;
             LlmClient llm;
-            string modelName;
+            AegisState snapshot;
+            DeviceSettings settings;
+            DialogueMessage[] history = _dialogueHistory.Skip(Math.Max(0, _dialogueHistory.Count - 8)).ToArray();
             lock (_stateGate)
             {
                 llm = BuildLlmClientLocked();
-                modelName = llm.ModelName;
+                settings = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(_store.Device));
+                snapshot = SnapshotStateLocked(_store.State);
             }
-            SetStatus("Council is gathering the local voices and the optional AI advisor (" + modelName + ")...");
+            if (!settings.LlmEnabled || !llm.IsConfigured)
+            {
+                ShowAiUnavailable("Set an AI endpoint and model in Settings.", speakReply, offlineText);
+                return;
+            }
+            SetStatus("Asking " + llm.ModelName + "...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                DialogueReply reply = null;
+                string error = null;
+                try
+                {
+                    reply = llm.Converse(snapshot, settings, question, history, delegate
+                    {
+                        lock (_stateGate)
+                        {
+                            if (cancellation.IsCancellationRequested || !_store.Device.LlmEnabled ||
+                                !AiAssistance.ReserveRequest(_store.Device, TimeUtil.Now())) return false;
+                            _store.SaveDevice();
+                            return true;
+                        }
+                    }, cancellation.Token, delegate
+                    {
+                        try { BeginInvoke(new Action(delegate { if (turn == _conversationTurn) SetStatus("AI reply is arriving…"); })); }
+                        catch (InvalidOperationException) { }
+                    });
+                }
+                catch (Exception exception) { error = exception is InvalidOperationException ? exception.Message : "The AI endpoint returned an unexpected response."; }
+                try { BeginInvoke(new Action(delegate
+                {
+                    if (turn != _conversationTurn || IsDisposed) return;
+                    _voiceLlmMs = watch.ElapsedMilliseconds;
+                    _voiceError = error ?? "";
+                    if (reply == null) { ShowAiUnavailable(error, speakReply, offlineText); return; }
+                    _voiceTools = reply.Tools;
+                    if (reply.Proposal != null)
+                    {
+                        CommandOutcome outcome;
+                        long now = TimeUtil.Now();
+                        _voiceIntent = reply.Proposal.Intent.ToString();
+                        lock (_stateGate)
+                        {
+                            outcome = FinishOutcomeLocked(_conversation.Execute(_store.State, reply.Proposal, now, "ai"), now, "ai", speakReply);
+                            if (outcome.Success) _store.SaveState();
+                        }
+                        RememberDialogue(settings, question, outcome.Success ? "The user confirmed the proposed action." : "The proposed action was not applied.");
+                        PresentOutcome(outcome, speakReply);
+                        RefreshAll();
+                        return;
+                    }
+                    RememberDialogue(settings, question, reply.Text);
+                    AppendTranscript("Aegis (AI)", reply.Text, Color.DarkGreen);
+                    SetStatus("AI reply received.");
+                    _lastSpokenReply = ConversationSpeech(reply.Text);
+                    if (speakReply) SpeakReply(_lastSpokenReply, true);
+                })); }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        private void RememberDialogue(DeviceSettings settings, string question, string answer)
+        {
+            if (settings.LlmMinimalContext || !settings.LlmShareHistory) return;
+            _dialogueHistory.Add(new DialogueMessage("user", question));
+            _dialogueHistory.Add(new DialogueMessage("assistant", answer));
+            if (_dialogueHistory.Count > 8) _dialogueHistory.RemoveRange(0, _dialogueHistory.Count - 8);
+        }
+
+        private void ShowAiUnavailable(string error, bool fromVoice, string offlineText)
+        {
+            if (offlineText != null)
+            {
+                long now = TimeUtil.Now();
+                ParsedCommand fallback = _conversation.Parse(offlineText, now);
+                if (LocalFastPath(fallback, "") || fallback.Intent == CommandIntent.Conversation || fallback.Intent == CommandIntent.Briefing)
+                {
+                    lock (_stateGate) PresentOutcome(_conversation.Execute(_store.State, fallback, now, "offline"), fromVoice);
+                    return;
+                }
+            }
+            PresentOutcome(CommandProcessor.Failure(error + " I can still help with your schedule and tasks offline."), fromVoice);
+        }
+
+        private void StartCouncilWithLlm(string question, AegisState snapshot, bool fromVoice)
+        {
+            LlmClient llm;
+            DeviceSettings privacy;
+            bool useAi;
+            lock (_stateGate)
+            {
+                llm = BuildLlmClientLocked();
+                privacy = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(_store.Device));
+                useAi = llm.IsConfigured && AiAssistance.ReserveRequest(_store.Device, TimeUtil.Now());
+                if (useAi) _store.SaveDevice();
+            }
+            if (!useAi)
+            {
+                OnCouncilFinished(CouncilEngine.Decide(snapshot, question, TimeUtil.Now(), null, false), null, fromVoice);
+                return;
+            }
+            SetStatus("Council is gathering the local voices and the optional AI advisor (" + llm.ModelName + ")...");
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string error = null;
                 DecisionRecord record = null;
-                try { record = CouncilEngine.Decide(snapshot, question, TimeUtil.Now(), llm, true); }
+                try { record = CouncilEngine.Decide(snapshot, question, TimeUtil.Now(), llm, true, privacy); }
                 catch (Exception exception) { error = exception.Message; }
-                try { BeginInvoke(new Action(delegate { OnCouncilFinished(record, error); })); }
-                catch (Exception) { }
+                try { BeginInvoke(new Action(delegate { OnCouncilFinished(record, error, fromVoice); })); }
+                catch (InvalidOperationException) { }
             });
         }
 
-        private void OnCouncilFinished(DecisionRecord record, string error)
+        private void OnCouncilFinished(DecisionRecord record, string error, bool fromVoice)
         {
             if (IsDisposed) return;
             if (error != null || record == null)
@@ -547,6 +719,8 @@ namespace Aegis.Windows
             string text = CouncilEngine.FormatDecision(record);
             AppendTranscript("Aegis", text, Color.Black);
             SetStatus("Council decision saved. Verdict: " + record.Verdict);
+            _lastSpokenReply = "The Council recommends " + record.Verdict + ".";
+            if (fromVoice) Speak(_lastSpokenReply, true);
             RefreshAll();
         }
 
@@ -732,6 +906,10 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         private void OpenSettings()
         {
+            CancelDialogue();
+            _dialogueHistory.Clear();
+            _followUpArmed = false;
+            StopRecognition();
             using (SettingsForm form = new SettingsForm(_store, _stateGate))
             {
                 if (form.ShowDialog(this) != DialogResult.OK) return;

@@ -122,6 +122,12 @@ namespace Aegis.Windows
             }
         }
 
+        public static long LoggedWorkMinutes(AegisState state, long from, long to)
+        {
+            return state.WorkLogs.Where(log => !log.Deleted && EffectiveLogTime(log) >= from && EffectiveLogTime(log) <= to)
+                .Sum(log => (long)Math.Max(0, log.Minutes));
+        }
+
         public static Dictionary<string, int> WorkMinutesByProject(AegisState state, long from, long to)
         {
             Dictionary<string, int> byProject = new Dictionary<string, int>();

@@ -329,9 +329,34 @@ class DeviceSettings {
     var speakReminders: Boolean = true
     var activityEnabled: Boolean = false
     var activitySampleSeconds: Int = 60
+    var transcriptionEnabled: Boolean = false
+    var transcriptionUrl: String = ""
+    var transcriptionModel: String = ""
+    var transcriptionLanguage: String = ""
+    var transcriptionVocabulary: String = ""
+    var transcriptionReuseGroqKey: Boolean = false
+    var transcriptionDailyBudget: Int = 20
+    var transcriptionRequestsToday: Int = 0
+    var transcriptionBudgetDate: String = ""
+    var recordingSeconds: Int = 18
+    var followUpSeconds: Int = 0
+    var llmShareVoiceTranscript: Boolean = false
+    var llmShareHistory: Boolean = false
+    var llmShareProjects: Boolean = false
+    var llmNativeTools: Boolean = false
+    var llmStreaming: Boolean = false
+    var nativeConfidencePercent: Int = 65
     var llmEnabled: Boolean = false
-    var llmBaseUrl: String = "http://localhost:11434/v1"
-    var llmModel: String = "llama3.1"
+    var llmBaseUrl: String = ""
+    var llmModel: String = ""
+    var llmMinimalContext: Boolean = true
+    var llmShareTasks: Boolean = false
+    var llmShareCalendar: Boolean = false
+    var llmShareMemories: Boolean = false
+    var llmShareBehavior: Boolean = false
+    var llmDailyBudget: Int = 20
+    var llmRequestsToday: Int = 0
+    var llmBudgetDate: String = ""
     var councilUseLlm: Boolean = false
     var googleClientId: String = ""
     var googleCalendarId: String = "primary"
@@ -364,8 +389,6 @@ class DeviceSettings {
         if (quietStartMinute < 0 || quietStartMinute >= 1440) quietStartMinute = 22 * 60
         if (quietEndMinute < 0 || quietEndMinute >= 1440) quietEndMinute = 7 * 60
         if (activitySampleSeconds < 15) activitySampleSeconds = 60
-        if (llmBaseUrl.isEmpty()) llmBaseUrl = "http://localhost:11434/v1"
-        if (llmModel.isEmpty()) llmModel = "llama3.1"
         if (googleCalendarId.isEmpty()) googleCalendarId = "primary"
         if (googleSyncIntervalMinutes < 5) googleSyncIntervalMinutes = 30
         if (syncIntervalMinutes < 1) syncIntervalMinutes = 5
@@ -377,6 +400,7 @@ class DeviceSettings {
 
 /** Secrets stored encrypted on this device; never synchronised or exported in plain text. */
 class LocalSecrets {
+    var transcriptionApiKey: String = ""
     var llmApiKey: String = ""
     var googleClientSecret: String = ""
     var googleRefreshToken: String = ""

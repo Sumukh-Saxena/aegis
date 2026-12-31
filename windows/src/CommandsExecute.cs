@@ -13,11 +13,17 @@ namespace Aegis.Windows
             if (cmd == null) return Failure("I didn't understand that.");
             switch (cmd.Intent)
             {
-                case CommandIntent.CreateTask: return ApplyCreateTask(state, cmd, now, source);
+                case CommandIntent.CreateTask:
+                    if (cmd.ReviewProposal)
+                        return Review(cmd, "Create task '" + cmd.Title + "'" + (cmd.DueAt > 0 ? ", due " + TimeUtil.FormatDateTime(cmd.DueAt) : "") + "?");
+                    return ApplyCreateTask(state, cmd, now, source);
                 case CommandIntent.CreateProject: return ApplyCreateProject(state, cmd, now, source);
                 case CommandIntent.CreateGoal: return ApplyCreateGoal(state, cmd, now, source);
-                case CommandIntent.CreateEvent: return ApplyCreateEvent(state, cmd, now, source);
-                case CommandIntent.Remember: return ApplyRemember(state, cmd, now, source);
+                case CommandIntent.CreateEvent:
+                    return cmd.ReviewProposal ? Review(cmd, "Schedule '" + cmd.Title + "' from " + TimeUtil.FormatDateTime(cmd.StartAt)
+                        + " to " + TimeUtil.FormatDateTime(cmd.EndAt) + "?") : ApplyCreateEvent(state, cmd, now, source);
+                case CommandIntent.Remember:
+                    return cmd.ReviewProposal ? Review(cmd, "Save this memory? " + cmd.Text) : ApplyRemember(state, cmd, now, source);
                 case CommandIntent.Recall: return ApplyRecall(state, cmd);
                 case CommandIntent.Briefing: return ApplyBriefing(state, cmd, now);
                 case CommandIntent.Focus: return ApplyFocus(state, now);
@@ -32,6 +38,12 @@ namespace Aegis.Windows
                     if (String.IsNullOrWhiteSpace(cmd.Query)) return Failure("Tell me the decision after 'council:'. For example: council: should I take on another project this month?");
                     DecisionRecord decision = CouncilEngine.Decide(state, cmd.Query, now, null, false);
                     return Success(CouncilEngine.FormatDecision(decision));
+                case CommandIntent.PauseSeries:
+                    var series = state.RecurringSeries.Where(item => !item.Deleted && !item.Paused
+                        && NormalizeQuery(item.Title) == NormalizeQuery(cmd.Title)).Take(2).ToList();
+                    if (series.Count != 1) return Failure("Specify one active recurring commitment by its exact title.");
+                    cmd.TargetId = series[0].Id;
+                    return Review(cmd, "Pause recurrence for '" + series[0].Title + "' until " + TimeUtil.FormatDate(cmd.DueAt) + "?");
                 case CommandIntent.CompleteTask:
                 case CommandIntent.RescheduleTask:
                 case CommandIntent.DeleteTask:
@@ -49,6 +61,11 @@ namespace Aegis.Windows
                         ? "I didn't understand that. Try: add task prepare lab report tomorrow, or ask for help."
                         : cmd.Hint);
             }
+        }
+
+        private static CommandOutcome Review(ParsedCommand cmd, string message)
+        {
+            return new CommandOutcome { NeedsConfirmation = true, Pending = cmd, Message = message };
         }
 
         internal static CommandOutcome Success(string message)
@@ -175,6 +192,7 @@ namespace Aegis.Windows
             if (cmd.Intent == CommandIntent.CompleteProject)
             {
                 candidates = FindActiveProjectMatches(state, cmd.Title).Select(p => new CandidateRef("project", p.Id, p.Title, DescribeProject(p))).ToList();
+                if (cmd.ReviewProposal) candidates.RemoveAll(candidate => NormalizeQuery(candidate.Title) != NormalizeQuery(cmd.Title));
                 if (candidates.Count == 0) return Failure("I couldn't find an active project matching '" + cmd.Title + "'.");
             }
             else if (cmd.Intent == CommandIntent.CompleteGoal)
@@ -185,6 +203,7 @@ namespace Aegis.Windows
             else
             {
                 candidates = FindOpenTaskMatches(state, cmd.Title).Select(t => new CandidateRef("task", t.Id, t.Title, DescribeTask(state, t, now))).ToList();
+                if (cmd.ReviewProposal) candidates.RemoveAll(candidate => NormalizeQuery(candidate.Title) != NormalizeQuery(cmd.Title));
                 if (candidates.Count == 0) return Failure("I couldn't find an open task matching '" + cmd.Title + "'.");
             }
             if (candidates.Count > 1)
@@ -207,6 +226,7 @@ namespace Aegis.Windows
                 candidates.Add(new CandidateRef("task", task.Id, task.Title, DescribeTask(state, task, now)));
             foreach (ProjectItem project in FindActiveProjectMatches(state, cmd.Title))
                 candidates.Add(new CandidateRef("project", project.Id, project.Title, DescribeProject(project)));
+            if (cmd.ReviewProposal) candidates.RemoveAll(candidate => NormalizeQuery(candidate.Title) != NormalizeQuery(cmd.Title));
             if (candidates.Count == 0) return Failure("I couldn't find an open task or active project matching '" + cmd.Title + "'.");
             if (candidates.Count > 1)
             {
@@ -266,7 +286,12 @@ namespace Aegis.Windows
         private static CommandOutcome ResolveSingle(AegisState state, ParsedCommand cmd, CandidateRef candidate, long now, string source)
         {
             if (cmd.Intent == CommandIntent.LogProgress)
-                return ApplyLogProgress(state, candidate, cmd.Minutes, "", now, source);
+            {
+                if (!cmd.ReviewProposal) return ApplyLogProgress(state, candidate, cmd.Minutes, "", now, source);
+                cmd.TargetId = candidate.Id;
+                cmd.TargetType = candidate.EntityType;
+                return Review(cmd, "Log " + cmd.Minutes + " minutes on " + candidate.EntityType + " '" + candidate.Title + "'?");
+            }
 
             if (cmd.Intent == CommandIntent.SetPriority)
             {
@@ -355,6 +380,31 @@ namespace Aegis.Windows
                 cancelled.Message = "Cancelled. No changes were made.";
                 return cancelled;
             }
+            if (pending.ReviewProposal)
+            {
+                if (pending.DueAt > 0 && pending.DueAt <= now) return Failure("That time has already passed.");
+                if (pending.Intent == CommandIntent.CreateTask) return ApplyCreateTask(state, pending, now, source);
+                if (pending.Intent == CommandIntent.Remember) return ApplyRemember(state, pending, now, source);
+                if (pending.Intent == CommandIntent.CreateEvent)
+                {
+                    if (pending.StartAt <= now) return Failure("That work block is in the past.");
+                    if (state.Events.Any(e => !e.Deleted && e.Busy && e.StartAt < pending.EndAt && e.EndAt > pending.StartAt))
+                        return Failure("That work block overlaps a busy calendar commitment.");
+                    return ApplyCreateEvent(state, pending, now, source);
+                }
+                if (pending.Intent == CommandIntent.PauseSeries)
+                {
+                    var series = state.RecurringSeries.FirstOrDefault(item => item.Id == pending.TargetId && !item.Deleted && !item.Paused);
+                    if (series == null || state.Projects.Any(project => project.Id == series.ProjectId && project.IsActive && project.MinWeeklyMinutes > 0))
+                        return Failure("That recurrence is unavailable or has protected time.");
+                    series.Paused = true;
+                    series.PausedUntil = pending.DueAt;
+                    series.UpdatedAt = now;
+                    return Success("Paused new occurrences of '" + series.Title + "' until " + TimeUtil.FormatDate(pending.DueAt) + ".");
+                }
+                if (pending.Intent == CommandIntent.LogProgress)
+                    return LogManualProgress(state, pending.TargetType, pending.TargetId, pending.Minutes, "", now, source);
+            }
             if (pending.Intent == CommandIntent.CompleteTask)
             {
                 TaskItem task = state.Tasks.FirstOrDefault(t => t.Id == pending.TargetId && t.IsOpen);
@@ -380,6 +430,8 @@ namespace Aegis.Windows
             {
                 TaskItem task = state.Tasks.FirstOrDefault(t => t.Id == pending.TargetId && t.IsOpen);
                 if (task == null) return Failure("That task is no longer open.");
+                if (pending.ReviewProposal && (task.Fixed || task.LockedStartAt > 0))
+                    return Failure("That task is locked to its schedule.");
                 if (pending.DueAt <= 0) return Failure("No new date was understood.");
                 task.DueAt = pending.DueAt;
                 task.RescheduleCount++;

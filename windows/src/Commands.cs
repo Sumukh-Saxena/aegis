@@ -7,6 +7,7 @@ namespace Aegis.Windows
 {
     public static partial class CommandProcessor
     {
+        internal const string UnknownHint = "I didn't understand that. Try: add task prepare lab report tomorrow; worked on lab report for 45 minutes; move lab report to Friday; or ask for help.";
         private const RegexOptions Opts = RegexOptions.IgnoreCase | RegexOptions.Compiled;
         private static readonly Regex CreateTaskRegex = new Regex(@"^(?<verb>add|create|remember|remind me to)\s+(?:a\s+)?(?:task\s+)?(?<body>.+)$", Opts);
         private static readonly Regex PrioritySuffixRegex = new Regex(@"\s+(?<p>critical|urgent|high|medium|normal|low)\s+priority$", Opts);
@@ -246,7 +247,7 @@ namespace Aegis.Windows
                 return ParseTaskBody(body, now, cmd);
             }
 
-            cmd.Hint = "I didn't understand that. Try: add task prepare lab report tomorrow; worked on lab report for 45 minutes; move lab report to Friday; or ask for help.";
+            cmd.Hint = UnknownHint;
             return cmd;
         }
 

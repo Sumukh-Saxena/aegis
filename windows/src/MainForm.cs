@@ -14,7 +14,15 @@ namespace Aegis.Windows
         private readonly object _stateGate = new object();
         private readonly SpeechService _speech = new SpeechService();
         private readonly ActivitySampler _sampler = new ActivitySampler();
-        private readonly List<ConversationMessage> _conversation = new List<ConversationMessage>();
+        private readonly ConversationSession _conversation = new ConversationSession();
+        private int _conversationTurn;
+        private string _lastSpokenReply = "";
+        private readonly List<DialogueMessage> _dialogueHistory = new List<DialogueMessage>();
+        private System.Threading.CancellationTokenSource _dialogueCancellation;
+        private bool _followUpArmed;
+        private string _voiceCapture = "Microphone off.";
+        private string _voiceMicrophone = "System default", _voiceProvider = "", _voiceTranscript = "", _voiceIntent = "", _voiceTools = "", _voiceError = "";
+        private long _voiceTranscriptionMs, _voiceLlmMs;
 
         private TabControl _tabs;
         private NotifyIcon _tray;
@@ -309,6 +317,9 @@ namespace Aegis.Windows
             FlowLayoutPanel actions = ButtonBar(
                 MakeButton("Push to talk", delegate { StartPushToTalk(); }),
                 MakeButton("Ask AI", delegate { AskAiButton(); }),
+                MakeButton("Read reply", delegate { Speak(_lastSpokenReply, true); }),
+                MakeButton("Voice diagnostics", delegate { ShowVoiceDiagnostics(); }),
+                MakeButton("Edit transcript", delegate { EditVoiceTranscript(); }),
                 MakeButton("Morning", delegate { ShowBriefing(BriefingKind.Morning); }),
                 MakeButton("Evening", delegate { ShowBriefing(BriefingKind.Evening); }),
                 MakeButton("Weekly", delegate { ShowBriefing(BriefingKind.Weekly); }),

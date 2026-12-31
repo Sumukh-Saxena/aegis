@@ -86,3 +86,22 @@ Last updated: 2026-12-31 (session 4 — Reliability, Intelligence & Autonomy Upg
   - `SyncStoreTest`: 7/7
   - `UpgradeTest`: 10/10
 - **Windows core tests (`windows\build.ps1 -Test`):** **489 checks passed, 0 failures**.
+
+
+## Conversational interaction upgrade
+
+- Added offline conversation sessions on Windows and Android for schedule, availability, next work, workload, productivity, neglect and rescheduling. Typed input and push-to-talk transcripts share the same routing and follow-up context.
+- Added optional AI fallback, editable provider presets, model discovery and connection tests. Device settings control daily request limits and which app data goes to the endpoint. Both chat and the Council advisor use those controls.
+- Routed the supported AI proposals through the same task and progress engines, with review and confirmation before writing any change.
+- Kept recognition push-to-talk and offline, ignored callbacks from cancelled recognition sessions, and added Read reply for typed and spoken conversations.
+- Verified model discovery, connection testing, quota backoff and timeouts against local mock endpoints. The Android debug APK built and all 40 unit tests passed.
+- Verified the presets against the compatibility docs. [Groq](https://console.groq.com/docs/openai), [Gemini](https://ai.google.dev/gemini-api/docs/openai), [OpenRouter](https://openrouter.ai/docs/api_reference/models), [Ollama](https://docs.ollama.com/api/openai-models), [LM Studio](https://lmstudio.ai/docs/developer/openai-compat).
+- Passed all 523 Windows core checks, including the existing cross-platform compatibility checks. Built the upgraded Windows app as windows/bin/Aegis.Conversation.exe because Aegis.exe was in use.
+
+
+## LLM-native voice and local tools
+
+- Added configurable, consent-gated microphone transcription on both platforms with Groq Whisper Large V3 Turbo and custom HTTPS endpoints. Remote captures are in memory. Local Windows and Android recognition and Windows Whisper CLI remain available.
+- Added a bounded conversational tool loop with native function calling and structured JSON, category permissions, opt-in history, and confirmation previews backed by the existing local engines. Added transcript correction, voice diagnostics, and optional one-shot follow-up capture.
+- Verified 537 Windows core checks and 42 Android unit tests. Local mock providers covered native tool calls, calendar sharing gates, streamed replies, quota backoff, and timeouts. Transcript fixtures covered incomplete and corrected speech, technical vocabulary, and Hinglish payloads. Physical microphones and live hosted credentials were outside this verification.
+- Built the canonical windows/bin/Aegis.exe and the Android debug APK. Installed the Windows file without stopping the existing tray process. Exit Aegis from the tray and relaunch to load this build.

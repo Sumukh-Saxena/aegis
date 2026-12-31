@@ -25,10 +25,13 @@ enum class CommandIntent {
     LIST_TASKS,
     AGENDA,
     FOCUS,
-    COUNCIL
+    COUNCIL,
+    CONVERSATION,
+    PAUSE_SERIES
 }
 
 class ParsedCommand {
+    internal var reviewProposal = false
     var intent: CommandIntent = CommandIntent.UNKNOWN
     var rawText: String = ""
     var title: String = ""
@@ -69,6 +72,7 @@ class CandidateRef {
 }
 
 class CommandOutcome {
+    internal var taskId: String = ""
     var success: Boolean = false
     var needsChoice: Boolean = false
     var needsConfirmation: Boolean = false

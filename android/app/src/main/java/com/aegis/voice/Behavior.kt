@@ -87,6 +87,10 @@ object BehaviorEngine {
         }
     }
 
+    fun loggedWorkMinutes(state: AegisState, from: Long, to: Long): Long =
+        state.workLogs.filter { !it.deleted && effectiveLogTime(it) in from..to }
+            .sumOf { it.minutes.coerceAtLeast(0).toLong() }
+
     fun workMinutesByProject(state: AegisState, from: Long, to: Long): Map<String, Int> {
         val byProject = LinkedHashMap<String, Int>()
         val tasksById = HashMap<String, TaskItem>()

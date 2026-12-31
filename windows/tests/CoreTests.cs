@@ -16,6 +16,9 @@ namespace Aegis.Windows.Tests
             try
             {
                 RunDateAndCommandTests(now);
+                RunConversationTests(now);
+                RunVoiceDialogueTests(now);
+                RunAiAssistanceTests(now);
                 RunTaskFlowTests(now);
                 RunProjectGoalEventTests(now);
                 RunMemoryTests(now);
@@ -76,6 +79,120 @@ namespace Aegis.Windows.Tests
             if (outcome.NeedsChoice) throw new InvalidOperationException("Unexpected choice for: " + text);
             if (outcome.NeedsConfirmation) return CommandProcessor.Confirm(state, outcome.Pending, true, now, "test");
             return outcome;
+        }
+
+        private static void RunConversationTests(long now)
+        {
+            AegisState state = NewState();
+            var session = new ConversationSession();
+            Func<string, CommandOutcome> say = text => session.Execute(state, session.Parse(text, now), now, "voice");
+            Assert(say("Hello.").Message.StartsWith("Hello"), "greeting");
+            Assert(say("Good morning").Message.StartsWith("Good morning"), "unpunctuated greeting");
+            Assert(say("uh, hi Aegis, how are you doing").Message.Contains("ready"), "filler and salutation");
+            Assert(say("what’s my day looking like").Success, "curly apostrophe agenda");
+            Assert(say("what do I have today").Success, "spoken agenda");
+            Assert(say("am i free this afternoon").Message.Contains("clear"), "free afternoon");
+            DateTime friday = TimeUtil.MillsToLocal(now).Date.AddDays(1);
+            state.Events.Add(new CalendarEvent { Title = "Friday appointment", StartAt = TimeUtil.DateTimeToMillis(friday.AddHours(14)),
+                EndAt = TimeUtil.DateTimeToMillis(friday.AddHours(15)) });
+            Assert(say("and what about Friday").Message.Contains("Friday appointment"), "availability follow-up keeps the period");
+            Assert(say("what have I been neglecting").Success, "neglect question");
+            Assert(say("how much work do I have left").Message.Contains("no open tasks"), "workload question");
+            Assert(say("how productive have i been").Message.Contains("logged"), "productivity question");
+            Assert(say("im tired today").Message.Contains("pace yourself"), "unpunctuated mood check-in");
+            Assert(say("add task").Message.Contains("called") && state.Tasks.Count == 0, "incomplete task does not create a placeholder");
+            Assert(say("i worked on the report").Message.Contains("How long"), "incomplete progress is handled locally");
+            Assert(say("add task finish the report today").Success, "task creation in session");
+            Assert(say("whats next").Message.Contains("finish the report"), "focus recommendation");
+            CommandOutcome move = say("move that to tomorrow");
+            Assert(move.NeedsConfirmation, "contextual move requires confirmation");
+            AssertEqual(state.Tasks[0].Id, move.Pending.TargetId, "contextual move uses task identity");
+            Assert(say("can we reschedule some things").Message.Contains("Which task"), "incomplete move asks for details");
+            Assert(say("finish the report").Message.Contains("When"), "follow-up supplies task");
+            move = say("Friday at 3pm");
+            Assert(move.NeedsConfirmation && move.Pending.DueAt == TimeUtil.DateTimeToMillis(friday.AddHours(15)), "follow-up supplies day and time");
+            AssertEqual(CommandIntent.Unknown, session.Parse("help me write a short thank you note", now).Intent, "no punctuation needed for AI fallback");
+        }
+
+        private static void RunVoiceDialogueTests(long now)
+        {
+            var state = NewState();
+            var device = new DeviceSettings { TranscriptionUrl = Transcription.GroqUrl, TranscriptionModel = Transcription.GroqModel,
+                TranscriptionVocabulary = "Pranav, Kubernetes, kaam", TranscriptionDailyBudget = 1 };
+            byte[] audio = { 82, 73, 70, 70, 0, 17, 255 };
+            byte[] multipart = Transcription.Multipart("boundary", device, audio);
+            string body = System.Text.Encoding.UTF8.GetString(multipart);
+            Assert(body.Contains("Pranav, Kubernetes, kaam") && body.Contains(Transcription.GroqModel), "multilingual transcription hints");
+            Assert(!body.Contains("name=\"language\""), "auto mode omits forced language");
+            int audioAt = Array.IndexOf(multipart, audio[0], body.IndexOf("Content-Type: audio/wav", StringComparison.Ordinal));
+            Assert(audioAt >= 0 && audio.SequenceEqual(multipart.Skip(audioAt).Take(audio.Length)), "multipart preserves microphone WAV bytes");
+            Assert(Transcription.Reserve(device, now) && !Transcription.Reserve(device, now), "transcription has a daily budget");
+            Assert(!Transcription.IsEndpoint("http://remote.example/audio/transcriptions"), "microphone audio requires HTTPS");
+
+            Func<string, Dictionary<string, object>, DialogueCall> call =
+                (name, args) => new DialogueCall { Name = name, Arguments = args };
+            var friday = TimeUtil.MillsToLocal(now).Date.AddDays(1);
+            state.Events.Add(new CalendarEvent { Title = "Protected study session", StartAt = TimeUtil.DateTimeToMillis(friday.AddHours(13)),
+                EndAt = TimeUtil.DateTimeToMillis(friday.AddHours(15)) });
+            var schedule = call("schedule", new Dictionary<string, object> { { "date", "Friday" } });
+            Assert(!DialogueTools.Read(state, device, schedule, now).Contains("Protected study"), "minimal AI does not read calendar");
+            device.LlmMinimalContext = false;
+            device.LlmShareCalendar = true;
+            Assert(DialogueTools.Read(state, device, schedule, now).Contains("Protected study"), "calendar tool reads a specific date");
+            Assert(!DialogueTools.Valid(call("shell", new Dictionary<string, object>())), "unsupported tool rejected");
+            Assert(!DialogueTools.Valid(call("schedule", new Dictionary<string, object> { { "path", "state.json" } })), "unknown tool arguments rejected");
+            var work = call("schedule_block", new Dictionary<string, object> { { "title", "Review Kubernetes PR" },
+                { "start", "Friday at 2pm" }, { "end", "Friday at 3pm" } });
+            var proposal = DialogueTools.Proposal(work, now);
+            var preview = CommandProcessor.Execute(state, proposal, now, "ai");
+            Assert(preview.NeedsConfirmation && state.Events.Count == 1, "calendar write is previewed");
+            Assert(!CommandProcessor.Confirm(state, preview.Pending, true, now, "ai").Success, "busy study time is protected");
+            AssertEqual(1, state.Events.Count, "overlapping proposal did not change calendar");
+            var session = new ConversationSession();
+            Run(state, "add task Kubernetes rollout", now);
+            session.Execute(state, session.Parse("whats next", now), now, "voice");
+            var corrected = session.Parse("Actually, forget that. Move it to Friday", now);
+            var move = session.Execute(state, corrected, now, "voice");
+            Assert(move.NeedsConfirmation && move.Pending.TargetTitle == "Kubernetes rollout", "speech correction keeps the referred task");
+            var progress = session.Parse("I worked on it for two hours but still haven't finished", now);
+            AssertEqual(120, progress.Minutes, "spoken progress handles English number words");
+        }
+
+        private static void RunAiAssistanceTests(long now)
+        {
+            var state = NewState();
+            Run(state, "add task confidential draft", now);
+            state.Memories.Add(new MemoryItem { Title = "private memory" });
+            var device = new DeviceSettings { LlmDailyBudget = 1, LlmShareTasks = true };
+            Assert(!AiAssistance.Context(state, device, now).Contains("confidential"), "minimal context overrides task sharing");
+            device.LlmMinimalContext = false;
+            string context = AiAssistance.Context(state, device, now);
+            Assert(context.Contains("confidential") && !context.Contains("private memory"), "privacy categories are independent");
+            Assert(AiAssistance.ReserveRequest(device, now), "reserve daily request");
+            device = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(device));
+            Assert(!AiAssistance.ReserveRequest(device, now), "daily request budget survives reload");
+            Assert(AiAssistance.ReserveRequest(device, now + Day), "next day resets budget");
+
+            ParsedCommand proposal;
+            AiAssistance.ParseReply("{\"action\":{\"type\":\"delete_task\",\"title\":\"confidential draft\"}}", now, out proposal);
+            Assert(proposal == null, "AI does not get a delete action");
+            AiAssistance.ParseReply("{\"action\":{\"type\":\"log_progress\",\"title\":\"confidential draft\",\"minutes\":2000}}", now, out proposal);
+            Assert(proposal == null, "AI progress duration is bounded");
+            AiAssistance.ParseReply("{\"action\":{\"type\":\"log_progress\",\"title\":\"confidential draft\",\"minutes\":25}}", now, out proposal);
+            CommandOutcome review = CommandProcessor.Execute(state, proposal, now, "ai");
+            Assert(review.NeedsConfirmation && state.WorkLogs.Count == 0, "AI progress requires confirmation");
+            Assert(CommandProcessor.Confirm(state, review.Pending, true, now, "ai").Success && state.WorkLogs.Count == 1, "confirmed AI progress uses work logs");
+
+            AiAssistance.ParseReply("{\"action\":{\"type\":\"create_task\",\"title\":\"prepare notes\",\"due\":\"2027-01-01T14:30\"}}", now, out proposal);
+            review = CommandProcessor.Execute(state, proposal, now, "ai");
+            Assert(review.NeedsConfirmation && state.Tasks.Count == 1, "AI task creation requires confirmation");
+            Assert(CommandProcessor.Confirm(state, review.Pending, true, now, "ai").Success && state.Tasks.Count == 2, "confirmed AI task creation");
+
+            AiAssistance.ParseReply("{\"action\":{\"type\":\"reschedule_task\",\"title\":\"confidential draft\",\"due\":\"Friday\"}}", now, out proposal);
+            review = CommandProcessor.Execute(state, proposal, now, "ai");
+            Assert(review.NeedsConfirmation && state.Tasks[0].DueAt == 0, "AI reschedule does not change the task before review");
+            CommandProcessor.Confirm(state, review.Pending, false, now, "ai");
+            AssertEqual(0L, state.Tasks[0].DueAt, "declined AI change leaves the task intact");
         }
 
         private static void RunDateAndCommandTests(long now)

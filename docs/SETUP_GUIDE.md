@@ -101,17 +101,25 @@ Both Windows and Android can run an encrypted peer-to-peer LAN sync server (no c
 6. **Note on speed:** Key derivation uses PBKDF2-HMAC-SHA1 with 120,000 iterations for security, so each sync round-trip takes ~5–15 seconds depending on hardware. Sync always runs in the background without freezing the UI.
 7. **Encrypted backups:** Export/Import `.aegisbackup` files from Settings (or Backup/Restore on Windows). Backups contain all shared state and device preferences (excluding API keys, OAuth tokens, and sync passphrase), protected with your chosen passphrase and HMAC-SHA256 tamper verification. Backups exported on Windows restore cleanly on Android and vice versa.
 
-## 6. Optional Local AI (Ollama / LM Studio)
+## 6. Conversational AI and voice
 
-Aegis works 100% offline with zero AI APIs. If you want optional conversational answers or an extra AI advisor voice in Council mode:
+Start a voice session from **Push to talk**, the Windows tray action or hotkey, or the Android tile. The app gives a capture cue and shows when the microphone is active. Press the voice button again to cancel. **Read reply** repeats the last response, **Edit transcript** lets you correct what Aegis heard, and **Voice diagnostics** shows the provider, microphone, recognition time, AI time, intent, tools, and errors for the current session.
 
-1. Install [Ollama](https://ollama.com/) (or LM Studio) locally and pull a model (e.g., `ollama pull llama3.1`).
-2. In Aegis Settings → AI & Google:
-   - Enable **optional OpenAI-compatible AI**.
-   - Windows Base URL: `http://localhost:11434/v1` (Android on same Wi-Fi: `http://<windows-ip>:11434/v1`).
-   - Model: `llama3.1` (leave API key blank for local Ollama).
-   - Optionally enable **Add AI advisor voice to Council mode**.
-3. The LLM receives read-only local context (top tasks, warnings, capacity, pinned/important memories, recent insights) and cannot mutate state directly. If it is offline or unreachable, all local features continue normally.
+### Choose speech transcription
+
+- Windows defaults to Windows SAPI. The Voice tab also supports a local Whisper CLI executable and model. Use a multilingual model with language **auto** for mixed-language speech.
+- Android defaults to on-device speech recognition on supported Android versions. Install the device's offline language pack to use it. Output uses the installed offline voice selected in Settings.
+- To use remote transcription, explicitly enable audio sharing in **Transcription** on Windows or **Speech transcription** on Android. Choose **Groq Whisper Large V3 Turbo** or supply a compatible HTTPS transcription endpoint and model. Leave the language blank for automatic detection. Vocabulary hints go to the selected endpoint with the recording. [Groq transcription documentation](https://console.groq.com/docs/speech-to-text)
+- Set a dedicated transcription key, or explicitly allow key reuse when both URLs point to Groq. **Record and transcribe a test phrase** on Windows or **Start or cancel microphone test** on Android uses the microphone and selected endpoint. Remote audio stays in memory in Aegis. Local Whisper uses a temporary WAV and removes it after processing.
+- Set a recording timeout and a daily transcription limit. An optional 4–15 second follow-up capture starts once after a successful spoken reply while Aegis has focus. The default is off. Review uncertain transcripts and use the microphone again to retry after an error.
+
+### Choose conversational reasoning
+
+- In **AI & Google**, enable optional AI and choose a preset or enter a custom OpenAI-compatible base URL and model. **Discover models** lists models where supported. **Test connection** sends a fixed test message using the selected model.
+- The reasoning provider is independent of transcription. Turn on **Allow the reasoning provider to receive voice transcripts** to use it for speech. The Android app can contact hosted providers directly.
+- **Minimal context** is enabled by default. Turn it off and choose the data to share with individual tools. **Include recent conversation turns** separately enables a bounded in-memory history. Changing Settings clears that history.
+- Enable **Use native function calling** for compatible models. Structured JSON mode supports models without native function calling and can stream replies. The app limits the number of tool rounds and previews task creation, progress, rescheduling, work blocks, recurring pauses, and memory changes before saving them.
+- The conversational daily limit counts each model request, including tool round trips. Rate-limited providers wait before accepting more requests. Aegis keeps offline features available and leaves the selected provider and model in your control.
 
 ## 7. Document & Roadmap Import
 
@@ -135,5 +143,5 @@ Aegis extracts the project title/deadline, section notes, durations, priorities,
 - **Day 3 (Google Calendar + PKCE):** Connect Google Calendar on Windows (and Android with your own OAuth credentials), verify imported events show in Calendar/Plan, confirm manual events are untouched, and note the 7-day testing-mode refresh note above.
 - **Day 4 (Recurrence Independent of Completion):** Create a daily recurring commitment without completing Monday's occurrence; verify Tuesday–Sunday still appear cleanly in the 7-day plan with no duplicates after LAN sync.
 - **Day 5 (Protected Commitments & Simulation):** Set `MinWeeklyMinutes` on a long-term project, add a large urgent deadline, verify Aegis explicitly reports any protected shortfall. Ask the 6-voice Council (`council: should I take on another project?`) and confirm Contrarian, First Principles Thinker, Expansionist, Outsider, Executor, and Chairman all appear.
-- **Day 6 (Voice & Sync Recovery):** Test `Ctrl+Shift+V` on Windows and the Quick Settings tile on Android; confirm offline-only speech and quiet hours suppression. Turn Wi-Fi off, edit a task on both devices, reconnect, and verify encrypted LAN sync converges and records concurrent delete/edit conflicts.
+- **Day 6 (Voice & Sync Recovery):** Test `Ctrl+Shift+V` on Windows and the Quick Settings tile on Android; confirm on-device speech in local mode, the capture indicator and cancel action, and quiet-hours suppression. Turn Wi-Fi off, edit a task on both devices, reconnect, and verify encrypted LAN sync converges and records concurrent delete/edit conflicts.
 - **Day 7 (Backup & Weekly Review):** Run the Weekly Review on both devices, export an encrypted `.aegisbackup` on Windows, and restore it on Android (and verify secrets/tokens are excluded).

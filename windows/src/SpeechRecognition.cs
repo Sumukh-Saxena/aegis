@@ -54,12 +54,16 @@ namespace Aegis.Windows
 
         public bool HasError { get { return !String.Equals(ErrorKind, "none", StringComparison.OrdinalIgnoreCase); } }
 
-        public string FormatSummary()
+        public long TranscriptionMilliseconds { get; set; }
+
+        public string FormatSummary(bool includeTranscript = true)
         {
             if (HasError)
                 return "[" + Engine + " | " + Language + " | " + Microphone + "] ERROR (" + ErrorKind + "): " + ErrorMessage;
             string conf = ConfidenceUnknown ? "n/a" : ((int)Math.Round(Math.Max(0f, Math.Min(1f, Confidence)) * 100f)) + "%";
-            return "[" + Engine + " | " + Language + " | " + Microphone + "] \"" + Transcript + "\" (confidence: " + conf + ")";
+            return "[" + Engine + " | " + Language + " | " + Microphone + "]"
+                + (includeTranscript ? " \"" + Transcript + "\"" : "")
+                + " (confidence: " + conf + ")";
         }
     }
 
@@ -226,7 +230,35 @@ namespace Aegis.Windows
             }
         }
 
-        private static bool CapturePcm(int deviceIndex, int maxDurationMs, Func<bool> stopRequested, Action<int> onLevel, out byte[] pcm, out string error)
+        public static byte[] CaptureVoice(int deviceIndex, int seconds, Func<bool> stopped, Action<int> onLevel)
+        {
+            byte[] pcm;
+            string error;
+            bool speech;
+            if (!CapturePcm(deviceIndex, Math.Max(4, Math.Min(45, seconds)) * 1000, stopped, onLevel, out pcm, out error, true))
+                throw new InvalidOperationException(error);
+            int peak, rms;
+            ComputeLevels(pcm, out peak, out rms);
+            speech = peak >= 3;
+            if (!speech) throw new InvalidOperationException("No speech detected. Check the selected microphone.");
+            using (var stream = new MemoryStream())
+            {
+                WriteWav(stream, pcm);
+                Array.Clear(pcm, 0, pcm.Length);
+                return stream.ToArray();
+            }
+        }
+
+        public static byte[] TranscriptionProbe()
+        {
+            using (var stream = new MemoryStream())
+            {
+                WriteWav(stream, new byte[32000]);
+                return stream.ToArray();
+            }
+        }
+
+        private static bool CapturePcm(int deviceIndex, int maxDurationMs, Func<bool> stopRequested, Action<int> onLevel, out byte[] pcm, out string error, bool endOnSilence = false)
         {
             pcm = new byte[0];
             error = "";
@@ -262,7 +294,8 @@ namespace Aegis.Windows
                     return false;
                 }
 
-                int elapsed = 0;
+                int elapsed = 0, lastSpeech = 0;
+                bool heard = false;
                 while (elapsed < maxDurationMs)
                 {
                     if (stopRequested != null && stopRequested()) break;
@@ -274,7 +307,13 @@ namespace Aegis.Windows
                         error = "Audio buffer prepare failed (code " + prep + ").";
                         return false;
                     }
-                    waveInAddBuffer(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+                    uint queued = waveInAddBuffer(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+                    if (queued != 0)
+                    {
+                        waveInUnprepareHeader(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+                        error = "Could not queue microphone buffer (code " + queued + ").";
+                        return false;
+                    }
                     int waited = 0;
                     while (waited < 160)
                     {
@@ -284,6 +323,13 @@ namespace Aegis.Windows
                         if ((check.dwFlags & 1) != 0) break; // WHDR_DONE
                     }
                     WAVEHDR done = (WAVEHDR)Marshal.PtrToStructure(hdrPtr, typeof(WAVEHDR));
+                    if ((done.dwFlags & 1) == 0)
+                    {
+                        waveInReset(handle);
+                        waveInUnprepareHeader(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+                        error = "The microphone stopped delivering audio.";
+                        return false;
+                    }
                     waveInUnprepareHeader(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
                     int recorded = (int)Math.Min(done.dwBytesRecorded, (uint)chunkBytes);
                     if (recorded > 0)
@@ -291,14 +337,13 @@ namespace Aegis.Windows
                         byte[] chunk = new byte[recorded];
                         Marshal.Copy(dataPtr, chunk, 0, recorded);
                         all.AddRange(chunk);
-                        if (onLevel != null)
-                        {
-                            int p, r;
-                            ComputeLevels(chunk, out p, out r);
-                            onLevel(p);
-                        }
+                        int peak, rms;
+                        ComputeLevels(chunk, out peak, out rms);
+                        if (onLevel != null) onLevel(peak);
+                        if (rms >= 2) { heard = true; lastSpeech = elapsed; }
                     }
                     elapsed += 100;
+                    if (endOnSilence && heard && elapsed - lastSpeech >= 1500) break;
                 }
                 waveInStop(handle);
                 waveInReset(handle);
@@ -340,9 +385,13 @@ namespace Aegis.Windows
 
         private static void WriteWavFile(string path, byte[] pcm)
         {
-            using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write))
-            using (BinaryWriter bw = new BinaryWriter(fs))
+            using (FileStream fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write)) WriteWav(fs, pcm);
+        }
+
+        private static void WriteWav(Stream stream, byte[] pcm)
+        {
             {
+                BinaryWriter bw = new BinaryWriter(stream);
                 int byteRate = SAMPLE_RATE * CHANNELS * BITS_PER_SAMPLE / 8;
                 short blockAlign = (short)(CHANNELS * BITS_PER_SAMPLE / 8);
                 bw.Write(Encoding.ASCII.GetBytes("RIFF"));
@@ -359,6 +408,7 @@ namespace Aegis.Windows
                 bw.Write(Encoding.ASCII.GetBytes("data"));
                 bw.Write(pcm.Length);
                 bw.Write(pcm);
+                bw.Flush();
             }
         }
     }
@@ -413,6 +463,8 @@ namespace Aegis.Windows
             Choices exactPhrases = new Choices(
                 "morning briefing", "evening briefing", "evening review", "weekly briefing", "weekly review",
                 "briefing", "give me a briefing", "status",
+                "hello", "good morning", "how are you", "what do i have today", "am i free this afternoon",
+                "what have i been neglecting", "how much work do i have left", "how productive have i been",
                 "what should i work on", "what should i work on now", "what should i focus on", "what is next",
                 "list tasks", "show my tasks", "open tasks",
                 "agenda", "schedule", "what is on my calendar today", "what is due today", "what is due this week",
@@ -472,17 +524,17 @@ namespace Aegis.Windows
             {
                 SpeechRecognitionEngine engine = new SpeechRecognitionEngine(chosen);
                 _engine = engine;
-                engine.InitialSilenceTimeout = TimeSpan.FromSeconds(8);
+                engine.InitialSilenceTimeout = TimeSpan.FromSeconds(Math.Min(8, Math.Max(4, settings.RecordingSeconds)));
                 engine.EndSilenceTimeout = TimeSpan.FromMilliseconds(1200);
                 engine.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(1800);
-                engine.BabbleTimeout = TimeSpan.FromSeconds(15);
+                engine.BabbleTimeout = TimeSpan.FromSeconds(Math.Max(4, Math.Min(45, settings.RecordingSeconds)));
                 engine.MaxAlternates = 5;
 
                 // Load both exact command grammar and general dictation grammar.
                 try { engine.LoadGrammar(BuildCommandGrammar(chosen.Culture)); } catch { }
                 DictationGrammar dictation = new DictationGrammar();
                 dictation.Name = "AegisDictation";
-                dictation.Weight = 0.8f;
+                dictation.Weight = 1.0f;
                 engine.LoadGrammar(dictation);
 
                 try
@@ -614,6 +666,12 @@ namespace Aegis.Windows
             }
         }
 
+        public void FinishCapture()
+        {
+            try { if (_engine != null) _engine.RecognizeAsyncStop(); }
+            catch (InvalidOperationException) { }
+        }
+
         private void Emit(SpeechRecognitionResult result)
         {
             if (_completed) return;
@@ -669,7 +727,7 @@ namespace Aegis.Windows
 
         public static string BuildArguments(string modelPath, string wavPath, string language)
         {
-            string lang = String.IsNullOrWhiteSpace(language) ? "en" : language.Trim();
+            string lang = String.IsNullOrWhiteSpace(language) ? "auto" : language.Trim();
             return "-m \"" + modelPath + "\" -f \"" + wavPath + "\" -l " + lang + " -nt --no-prints";
         }
 
@@ -682,7 +740,7 @@ namespace Aegis.Windows
             _stopRequested = false;
             string exe = (settings.WhisperExecutablePath ?? "").Trim();
             string model = (settings.WhisperModelPath ?? "").Trim();
-            string lang = String.IsNullOrWhiteSpace(settings.WhisperLanguage) ? "en" : settings.WhisperLanguage.Trim();
+            string lang = String.IsNullOrWhiteSpace(settings.WhisperLanguage) ? "auto" : settings.WhisperLanguage.Trim();
             string micName = String.IsNullOrWhiteSpace(settings.SpeechMicrophoneName) ? "System default" : settings.SpeechMicrophoneName;
 
             if (exe.Length == 0 || !File.Exists(exe))
@@ -712,9 +770,9 @@ namespace Aegis.Windows
                 try
                 {
                     int deviceIndex = SpeechHardware.ResolveDeviceIndex(settings.SpeechMicrophoneName);
-                    if (onStatus != null) onStatus("Recording up to 6s (local Whisper, " + lang + ")… press Stop to finish early.");
+                    if (onStatus != null) onStatus("Recording locally with Whisper (" + lang + "). Press Push to talk to cancel.");
                     string recErr;
-                    if (!SpeechHardware.RecordWav(wavPath, deviceIndex, 6000, () => _stopRequested, onLevel, out recErr))
+                    if (!SpeechHardware.RecordWav(wavPath, deviceIndex, Math.Max(4, Math.Min(20, settings.RecordingSeconds)) * 1000, () => _stopRequested, onLevel, out recErr))
                     {
                         onResult(new SpeechRecognitionResult
                         {
@@ -723,6 +781,7 @@ namespace Aegis.Windows
                         });
                         return;
                     }
+                    if (_stopRequested) return;
                     if (onStatus != null) onStatus("Transcribing locally with Whisper…");
                     ProcessStartInfo psi = new ProcessStartInfo
                     {
@@ -739,9 +798,12 @@ namespace Aegis.Windows
                     int exitCode;
                     using (Process proc = Process.Start(psi))
                     {
-                        stdout = proc.StandardOutput.ReadToEnd();
-                        stderr = proc.StandardError.ReadToEnd();
-                        if (!proc.WaitForExit(30000))
+                        proc.BeginErrorReadLine();
+                        var read = System.Threading.Tasks.Task.Factory.StartNew(() => proc.StandardOutput.ReadToEnd());
+                        var timer = Stopwatch.StartNew();
+                        while (!_stopRequested && timer.ElapsedMilliseconds < 30000 && !proc.WaitForExit(100)) { }
+                        if (_stopRequested) { try { proc.Kill(); } catch { } return; }
+                        if (!proc.HasExited || !read.Wait(1000))
                         {
                             try { proc.Kill(); } catch { }
                             onResult(new SpeechRecognitionResult
@@ -751,6 +813,8 @@ namespace Aegis.Windows
                             });
                             return;
                         }
+                        stdout = read.Result;
+                        stderr = "";
                         exitCode = proc.ExitCode;
                     }
                     if (exitCode != 0)

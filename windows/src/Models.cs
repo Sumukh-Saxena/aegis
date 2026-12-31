@@ -527,16 +527,36 @@ namespace Aegis.Windows
             SpeechAutoExecuteConfidence = 0.65;
             WhisperExecutablePath = "";
             WhisperModelPath = "";
-            WhisperLanguage = "en";
+            WhisperLanguage = "auto";
             LastRecognitionSummary = "";
             QuietStartMinute = 22 * 60;
             QuietEndMinute = 7 * 60;
             SpeakReminders = true;
             ActivityEnabled = false;
             ActivitySampleSeconds = 60;
+            TranscriptionEnabled = false;
+            TranscriptionUrl = "";
+            TranscriptionModel = "";
+            TranscriptionLanguage = "";
+            TranscriptionVocabulary = "";
+            TranscriptionReuseGroqKey = false;
+            TranscriptionDailyBudget = 20;
+            TranscriptionRequestsToday = 0;
+            TranscriptionBudgetDate = "";
+            RecordingSeconds = 18;
+            FollowUpSeconds = 0;
+            LlmShareVoiceTranscript = false;
+            LlmShareHistory = false;
+            LlmShareProjects = false;
+            LlmNativeTools = false;
+            LlmStreaming = false;
+            NativeConfidencePercent = 65;
             LlmEnabled = false;
-            LlmBaseUrl = "http://localhost:11434/v1";
-            LlmModel = "llama3.1";
+            LlmBaseUrl = "";
+            LlmModel = "";
+            LlmMinimalContext = true;
+            LlmDailyBudget = 20;
+            LlmBudgetDate = "";
             CouncilUseLlm = false;
             GoogleClientId = "";
             GoogleCalendarId = "primary";
@@ -587,9 +607,34 @@ namespace Aegis.Windows
         public bool SpeakReminders { get; set; }
         public bool ActivityEnabled { get; set; }
         public int ActivitySampleSeconds { get; set; }
+        public bool TranscriptionEnabled { get; set; }
+        public string TranscriptionUrl { get; set; }
+        public string TranscriptionModel { get; set; }
+        public string TranscriptionLanguage { get; set; }
+        public string TranscriptionVocabulary { get; set; }
+        public bool TranscriptionReuseGroqKey { get; set; }
+        public int TranscriptionDailyBudget { get; set; }
+        public int TranscriptionRequestsToday { get; set; }
+        public string TranscriptionBudgetDate { get; set; }
+        public int RecordingSeconds { get; set; }
+        public int FollowUpSeconds { get; set; }
+        public bool LlmShareVoiceTranscript { get; set; }
+        public bool LlmShareHistory { get; set; }
+        public bool LlmShareProjects { get; set; }
+        public bool LlmNativeTools { get; set; }
+        public bool LlmStreaming { get; set; }
+        public int NativeConfidencePercent { get; set; }
         public bool LlmEnabled { get; set; }
         public string LlmBaseUrl { get; set; }
         public string LlmModel { get; set; }
+        public bool LlmMinimalContext { get; set; }
+        public bool LlmShareTasks { get; set; }
+        public bool LlmShareCalendar { get; set; }
+        public bool LlmShareMemories { get; set; }
+        public bool LlmShareBehavior { get; set; }
+        public int LlmDailyBudget { get; set; }
+        public int LlmRequestsToday { get; set; }
+        public string LlmBudgetDate { get; set; }
         public bool CouncilUseLlm { get; set; }
         public string GoogleClientId { get; set; }
         public string GoogleCalendarId { get; set; }
@@ -628,8 +673,7 @@ namespace Aegis.Windows
             if (QuietStartMinute < 0 || QuietStartMinute >= 1440) QuietStartMinute = 22 * 60;
             if (QuietEndMinute < 0 || QuietEndMinute >= 1440) QuietEndMinute = 7 * 60;
             if (ActivitySampleSeconds < 15) ActivitySampleSeconds = 60;
-            if (String.IsNullOrEmpty(LlmBaseUrl)) LlmBaseUrl = "http://localhost:11434/v1";
-            if (String.IsNullOrEmpty(LlmModel)) LlmModel = "llama3.1";
+
             if (String.IsNullOrEmpty(GoogleCalendarId)) GoogleCalendarId = "primary";
             if (GoogleCalendarIds == null) GoogleCalendarIds = new List<string>();
             if (GoogleSyncTokens == null) GoogleSyncTokens = new Dictionary<string, string>();
@@ -645,7 +689,7 @@ namespace Aegis.Windows
             if (SpeechAutoExecuteConfidence < 0.0 || SpeechAutoExecuteConfidence > 1.0) SpeechAutoExecuteConfidence = 0.65;
             if (WhisperExecutablePath == null) WhisperExecutablePath = "";
             if (WhisperModelPath == null) WhisperModelPath = "";
-            if (String.IsNullOrEmpty(WhisperLanguage)) WhisperLanguage = "en";
+            if (String.IsNullOrEmpty(WhisperLanguage)) WhisperLanguage = "auto";
             if (LastRecognitionSummary == null) LastRecognitionSummary = "";
             if (LlmBaseUrl == null) LlmBaseUrl = "";
             if (LlmModel == null) LlmModel = "";
@@ -664,6 +708,7 @@ namespace Aegis.Windows
     {
         public LocalSecrets()
         {
+            TranscriptionApiKey = "";
             LlmApiKey = "";
             GoogleClientSecret = "";
             GoogleRefreshToken = "";
@@ -671,6 +716,7 @@ namespace Aegis.Windows
             SyncPassphrase = "";
         }
 
+        public string TranscriptionApiKey { get; set; }
         public string LlmApiKey { get; set; }
         public string GoogleClientSecret { get; set; }
         public string GoogleRefreshToken { get; set; }

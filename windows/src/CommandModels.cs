@@ -28,11 +28,14 @@ namespace Aegis.Windows
         ListTasks,
         Agenda,
         Focus,
-        Council
+        Council,
+        Conversation,
+        PauseSeries
     }
 
     public sealed class ParsedCommand
     {
+        internal bool ReviewProposal { get; set; }
         public ParsedCommand()
         {
             Intent = CommandIntent.Unknown;
@@ -104,6 +107,7 @@ namespace Aegis.Windows
 
     public sealed class CommandOutcome
     {
+        internal string TaskId { get; set; }
         public CommandOutcome()
         {
             Message = "";

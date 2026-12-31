@@ -1,28 +1,18 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace Aegis.Windows
 {
-    public sealed class ConversationMessage
-    {
-        public ConversationMessage() { Role = "user"; Content = ""; }
-        public ConversationMessage(string role, string content) { Role = role; Content = content; }
-        public string Role { get; set; }
-        public string Content { get; set; }
-    }
-
-    /// <summary>
-    /// Optional OpenAI-compatible chat completions client. Works with a local Ollama / LM Studio server
-    /// (no API key, no paid dependency) or any compatible hosted endpoint if the user configures one.
-    /// </summary>
     public sealed class LlmClient
     {
-        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
+        private static readonly ConcurrentDictionary<string, DateTime> QuotaUntil = new ConcurrentDictionary<string, DateTime>();
         private readonly string _baseUrl;
         private readonly string _model;
         private readonly string _apiKey;
@@ -32,8 +22,8 @@ namespace Aegis.Windows
         {
             _baseUrl = (baseUrl ?? "").Trim().TrimEnd('/');
             _model = (model ?? "").Trim();
-            _apiKey = apiKey ?? "";
-            TimeoutMs = 45000;
+            _apiKey = (apiKey ?? "").Trim();
+            TimeoutMs = 15000;
         }
 
         public string ModelName { get { return _model; } }
@@ -41,182 +31,260 @@ namespace Aegis.Windows
 
         public string Complete(string systemPrompt, string userPrompt, int maxTokens)
         {
-            List<ConversationMessage> messages = new List<ConversationMessage>();
-            if (!String.IsNullOrWhiteSpace(systemPrompt)) messages.Add(new ConversationMessage("system", systemPrompt));
-            messages.Add(new ConversationMessage("user", userPrompt));
-            return Chat(messages, maxTokens);
-        }
-
-        public string Chat(List<ConversationMessage> messages, int maxTokens)
-        {
-            if (!IsConfigured) throw new InvalidOperationException("No LLM endpoint and model are configured.");
-            if (!_baseUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !_baseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The LLM base URL must start with http:// or https://.");
-            string url = _baseUrl + "/chat/completions";
-            object payload = new
+            if (!IsConfigured) throw new InvalidOperationException("Set an AI endpoint and model in Settings.");
+            var serializer = new JavaScriptSerializer();
+            var payload = new
             {
                 model = _model,
-                messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray(),
-                temperature = 0.3,
-                max_tokens = Math.Max(32, maxTokens),
+                messages = new[] { new { role = "system", content = systemPrompt }, new { role = "user", content = userPrompt } },
+                max_tokens = maxTokens,
                 stream = false
             };
-            byte[] body = Encoding.UTF8.GetBytes(Serializer.Serialize(payload));
-            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
-            request.Method = "POST";
-            request.ContentType = "application/json; charset=utf-8";
+            var root = Request("/chat/completions", serializer.Serialize(payload));
+            var first = At(ArrayAt(root, "choices").FirstOrDefault());
+            var message = At(Value(first, "message"));
+            object content = Value(message, "content");
+            string reply = content as string ?? Value(first, "text") as string;
+            if (reply == null && content is object[])
+                reply = String.Concat(((object[])content).Select(p => Value(At(p), "text") as string));
+            if (String.IsNullOrWhiteSpace(reply)) throw new InvalidOperationException("The AI provider returned no reply.");
+            return reply.Trim();
+        }
+
+        internal DialogueReply Converse(AegisState snapshot, DeviceSettings settings, string question,
+            IEnumerable<DialogueMessage> history, Func<bool> reserve, CancellationToken token, Action onStreaming)
+        {
+            var serializer = new JavaScriptSerializer();
+            var messages = new List<object>
+            {
+                new { role = "system", content = DialogueTools.Prompt(settings) + "\nLocal time: " + TimeUtil.FormatDateTime(TimeUtil.Now()) }
+            };
+            if (!settings.LlmMinimalContext && settings.LlmShareHistory)
+                messages.AddRange(history.Select(turn => (object)new { role = turn.Role, content = turn.Text }));
+            messages.Add(new { role = "user", content = question });
+            var executed = new List<string>();
+            for (int round = 0; round < 3; round++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!reserve()) throw new InvalidOperationException("The daily AI request limit has been reached.");
+                token.ThrowIfCancellationRequested();
+                bool stream = settings.LlmStreaming && !settings.LlmNativeTools;
+                var payload = new Dictionary<string, object> { { "model", _model }, { "messages", messages },
+                    { "max_tokens", 500 }, { "stream", stream } };
+                if (settings.LlmNativeTools) payload["tools"] = DialogueTools.Definitions();
+                var response = Request("/chat/completions", serializer.Serialize(payload), token, stream ? onStreaming : null);
+                var message = At(Value(At(ArrayAt(response, "choices").FirstOrDefault()), "message"));
+                string reply = (Value(message, "content") as string ?? "").Trim();
+                object[] calls;
+                if (settings.LlmNativeTools) calls = ArrayAt(message, "tool_calls");
+                else
+                {
+                    string json = Unwrap(reply);
+                    var envelope = json.StartsWith("{", StringComparison.Ordinal) ? At(serializer.DeserializeObject(json)) : null;
+                    calls = ArrayAt(envelope, "tool_calls");
+                    if (envelope != null && calls.Length == 0) throw new InvalidOperationException("The model returned an invalid tool request.");
+                }
+                if (calls.Length == 0)
+                {
+                    if (reply.Length == 0) throw new InvalidOperationException("The AI provider returned no reply.");
+                    return new DialogueReply { Text = reply, Tools = String.Join(", ", executed.ToArray()) };
+                }
+                if (calls.Length > 3 || round == 2) throw new InvalidOperationException("The conversation exceeded its local tool limit.");
+                var parsed = new List<DialogueCall>();
+                foreach (object raw in calls)
+                {
+                    var obj = At(raw);
+                    var data = settings.LlmNativeTools ? At(Value(obj, "function")) : obj;
+                    object args = Value(data, "arguments");
+                    if (settings.LlmNativeTools && args is string) args = serializer.DeserializeObject((string)args);
+                    var call = new DialogueCall { Name = Value(data, "name") as string, Arguments = At(args),
+                        Id = Value(obj, "id") as string };
+                    if (!DialogueTools.Valid(call) || (settings.LlmNativeTools && String.IsNullOrWhiteSpace(call.Id)))
+                        throw new InvalidOperationException("The model requested an invalid or unsupported Aegis tool.");
+                    parsed.Add(call);
+                }
+                if (parsed.Any(call => DialogueTools.IsWrite(call.Name)))
+                {
+                    if (parsed.Count != 1) throw new InvalidOperationException("The AI must propose one change at a time.");
+                    var proposal = DialogueTools.Proposal(parsed[0], TimeUtil.Now());
+                    if (proposal == null) throw new InvalidOperationException("The proposed change had invalid details.");
+                    executed.Add(parsed[0].Name + " (preview)");
+                    return new DialogueReply { Proposal = proposal, Tools = String.Join(", ", executed.ToArray()) };
+                }
+                if (settings.LlmNativeTools)
+                    messages.Add(new { role = "assistant", content = reply, tool_calls = calls });
+                else messages.Add(new { role = "assistant", content = reply });
+                foreach (var call in parsed)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string data = DialogueTools.Read(snapshot, settings, call, TimeUtil.Now());
+                    executed.Add(call.Name);
+                    if (settings.LlmNativeTools) messages.Add(new { role = "tool", tool_call_id = call.Id, content = data });
+                    else messages.Add(new { role = "user", content = serializer.Serialize(new { local_tool_result = call.Name, data }) });
+                }
+            }
+            throw new InvalidOperationException("The conversation exceeded its local tool limit.");
+        }
+
+        private static string Unwrap(string text)
+        {
+            const string fence = "```";
+            int line = text.IndexOf('\n');
+            if (line >= 0 && text.StartsWith(fence, StringComparison.Ordinal) && text.EndsWith(fence, StringComparison.Ordinal) && text.Length > line + 4)
+                return text.Substring(line + 1, text.Length - line - 4).Trim();
+            return text;
+        }
+
+        public string[] DiscoverModels()
+        {
+            var root = Request("/models", null);
+            if (!(Value(root, "data") is object[]))
+                throw new InvalidOperationException("This endpoint did not return an OpenAI-compatible model list.");
+            return ArrayAt(root, "data").Select(m => Value(At(m), "id") as string)
+                .Where(m => !String.IsNullOrWhiteSpace(m)).Distinct().OrderBy(m => m, StringComparer.Ordinal).ToArray();
+        }
+
+        public void TestConnection()
+        {
+            Complete("This is a connection test.", "Reply with OK.", 32);
+        }
+
+        public static bool IsValidEndpoint(string baseUrl)
+        {
+            Uri url;
+            return Uri.TryCreate(baseUrl, UriKind.Absolute, out url)
+                && (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps)
+                && url.Host.Length > 0 && url.UserInfo.Length == 0 && url.Query.Length == 0 && url.Fragment.Length == 0;
+        }
+
+        private Dictionary<string, object> Request(string path, string payload, CancellationToken token = default(CancellationToken), Action onStreaming = null)
+        {
+            if (!IsValidEndpoint(_baseUrl)) throw new InvalidOperationException("Enter a valid HTTP or HTTPS AI base URL.");
+            DateTime blockedUntil;
+            if (QuotaUntil.TryGetValue(_baseUrl, out blockedUntil) && blockedUntil > DateTime.UtcNow)
+                throw new InvalidOperationException("The AI provider is rate limited. Try again after " + blockedUntil.ToLocalTime().ToString("g") + ".");
+            var request = (HttpWebRequest)WebRequest.Create(_baseUrl + path);
+            request.Method = payload == null ? "GET" : "POST";
+            request.AllowAutoRedirect = false;
+            request.Proxy = null;
             request.Accept = "application/json";
             request.Timeout = TimeoutMs;
             request.ReadWriteTimeout = TimeoutMs;
             request.KeepAlive = false;
-            if (_apiKey.Length > 0)
-                request.Headers["Authorization"] = "Bearer " + _apiKey;
-            request.ContentLength = body.Length;
-            using (Stream stream = request.GetRequestStream())
-                stream.Write(body, 0, body.Length);
+            if (_apiKey.Length > 0) request.Headers["Authorization"] = "Bearer " + _apiKey;
 
-            string responseText;
+            var deadline = System.Diagnostics.Stopwatch.StartNew();
+            using (token.Register(request.Abort))
+            using (var timeout = new Timer(_ => request.Abort(), null, TimeoutMs, Timeout.Infinite))
             try
             {
-                using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-                using (Stream responseStream = response.GetResponseStream())
-                using (StreamReader reader = new StreamReader(responseStream, Encoding.UTF8))
-                    responseText = reader.ReadToEnd();
-            }
-            catch (WebException exception)
-            {
-                string detail = exception.Message;
-                try
+                token.ThrowIfCancellationRequested();
+                if (payload != null)
                 {
-                    if (exception.Response != null)
-                    {
-                        using (StreamReader reader = new StreamReader(exception.Response.GetResponseStream(), Encoding.UTF8))
-                        {
-                            string errorBody = reader.ReadToEnd();
-                            if (!String.IsNullOrWhiteSpace(errorBody)) detail = Trim(errorBody, 240);
-                        }
-                    }
+                    byte[] body = Encoding.UTF8.GetBytes(payload);
+                    request.ContentType = "application/json; charset=utf-8";
+                    request.ContentLength = body.Length;
+                    using (Stream stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
                 }
-                catch { }
-                throw new InvalidOperationException("The LLM request failed: " + detail);
-            }
-
-            string content = ExtractContent(responseText);
-            if (String.IsNullOrWhiteSpace(content))
-                throw new InvalidOperationException("The LLM returned an empty or unexpected response.");
-            return content.Trim();
-        }
-
-        private static string ExtractContent(string responseJson)
-        {
-            object parsed = Serializer.DeserializeObject(responseJson ?? "");
-            Dictionary<string, object> root = parsed as Dictionary<string, object>;
-            if (root == null) return null;
-            object error;
-            if (root.TryGetValue("error", out error) && error != null)
-            {
-                Dictionary<string, object> errorObject = error as Dictionary<string, object>;
-                if (errorObject != null && errorObject.ContainsKey("message")) throw new InvalidOperationException("The LLM returned an error: " + Convert.ToString(errorObject["message"]));
-                throw new InvalidOperationException("The LLM returned an error: " + Convert.ToString(error));
-            }
-            object choicesObject;
-            if (!root.TryGetValue("choices", out choicesObject)) return null;
-            object[] choices = choicesObject as object[];
-            if (choices == null || choices.Length == 0) return null;
-            Dictionary<string, object> first = choices[0] as Dictionary<string, object>;
-            if (first == null) return null;
-            object messageObject;
-            if (first.TryGetValue("message", out messageObject))
-            {
-                Dictionary<string, object> message = messageObject as Dictionary<string, object>;
-                object contentObject;
-                if (message != null && message.TryGetValue("content", out contentObject))
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    string content = contentObject as string;
-                    if (content != null) return content;
-                    object[] parts = contentObject as object[];
-                    if (parts != null)
+                    if ((int)response.StatusCode != 200) throw HttpError((int)response.StatusCode, response.Headers["Retry-After"]);
+                    using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
                     {
-                        StringBuilder builder = new StringBuilder();
-                        foreach (object part in parts)
+                        if (onStreaming != null && response.ContentType.Contains("text/event-stream"))
                         {
-                            Dictionary<string, object> partObject = part as Dictionary<string, object>;
-                            if (partObject != null && partObject.ContainsKey("text")) builder.Append(Convert.ToString(partObject["text"]));
+                            var streamText = new StringBuilder();
+                            var parser = new JavaScriptSerializer();
+                            string line;
+                            while ((line = reader.ReadLine()) != null)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                                string data = line.Substring(5).Trim();
+                                if (data == "[DONE]") break;
+                                var chunk = At(parser.DeserializeObject(data));
+                                var delta = At(Value(At(ArrayAt(chunk, "choices").FirstOrDefault()), "delta"));
+                                var piece = Value(delta, "content") as string;
+                                if (String.IsNullOrEmpty(piece)) continue;
+                                if (streamText.Length == 0) onStreaming();
+                                if (streamText.Length + piece.Length > 32768) throw new InvalidOperationException("The AI response was too large.");
+                                streamText.Append(piece);
+                            }
+                            return new Dictionary<string, object> { { "choices", new object[] {
+                                new Dictionary<string, object> { { "message", new Dictionary<string, object> { { "content", streamText.ToString() } } } }
+                            } } };
                         }
-                        return builder.ToString();
+                        var buffer = new char[4096];
+                        var result = new StringBuilder();
+                        int count;
+                        while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            if (deadline.ElapsedMilliseconds > TimeoutMs) throw new InvalidOperationException("The AI request timed out.");
+                            if (result.Length + count > 4 * 1024 * 1024) throw new InvalidOperationException("The AI response was too large.");
+                            result.Append(buffer, 0, count);
+                        }
+                        try
+                        {
+                            var root = At(new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 }.DeserializeObject(result.ToString()));
+                            if (root != null && Value(root, "error") == null) return root;
+                        }
+                        catch (ArgumentException) { }
+                        catch (InvalidOperationException) { }
+                        throw new InvalidOperationException("The AI provider returned an unexpected response.");
                     }
                 }
             }
-            object textObject;
-            if (first.TryGetValue("text", out textObject)) return textObject as string;
-            return null;
+            catch (WebException error)
+            {
+                token.ThrowIfCancellationRequested();
+                using (var response = error.Response as HttpWebResponse)
+                    if (response != null) throw HttpError((int)response.StatusCode, response.Headers["Retry-After"]);
+                if ((error.Status == WebExceptionStatus.Timeout || deadline.ElapsedMilliseconds >= TimeoutMs)) throw new InvalidOperationException("The AI request timed out.");
+                throw new InvalidOperationException("Could not reach the configured AI endpoint.");
+            }
+            catch (IOException)
+            {
+                throw new InvalidOperationException("The AI connection timed out or closed before the reply arrived.");
+            }
         }
 
-        private static string Trim(string value, int max)
+        private InvalidOperationException HttpError(int status, string retryAfter)
         {
-            string clean = (value ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
-            return clean.Length <= max ? clean : clean.Substring(0, max) + "…";
+            if (status == 429 || status == 402)
+            {
+                int seconds;
+                DateTimeOffset retryDate;
+                if (!Int32.TryParse(retryAfter, out seconds))
+                    seconds = DateTimeOffset.TryParse(retryAfter, out retryDate)
+                        ? (int)Math.Max(0, Math.Min(86400, (retryDate - DateTimeOffset.UtcNow).TotalSeconds)) : 60;
+                QuotaUntil[_baseUrl] = DateTime.UtcNow.AddSeconds(Math.Max(30, Math.Min(86400, seconds)));
+                return new InvalidOperationException("The AI provider reported a quota, rate limit, or credit limit (HTTP " + status + ").");
+            }
+            if (status == 401 || status == 403) return new InvalidOperationException("The AI provider denied access. Check your API key and permissions.");
+            if (status == 408 || status == 504) return new InvalidOperationException("The AI request timed out at the provider.");
+            return new InvalidOperationException("The AI provider returned HTTP " + status + ". Check the base URL and model.");
         }
 
-        public string AskAegis(AegisState state, List<ConversationMessage> history, string question, long now, int maxTokens)
+        internal static Dictionary<string, object> At(object value) { return value as Dictionary<string, object>; }
+        internal static object Value(Dictionary<string, object> obj, string key)
         {
-            string system = BuildSystemPrompt(state, now);
-            List<ConversationMessage> messages = new List<ConversationMessage>();
-            messages.Add(new ConversationMessage("system", system));
-            if (history != null)
-            {
-                foreach (ConversationMessage turn in history.Where(t => t != null && (t.Role == "user" || t.Role == "assistant")).Reverse().Take(8).Reverse())
-                    messages.Add(new ConversationMessage(turn.Role, Trim(turn.Content, 800)));
-            }
-            messages.Add(new ConversationMessage("user", question));
-            return Chat(messages, maxTokens);
+            object value;
+            return obj != null && obj.TryGetValue(key, out value) ? value : null;
         }
-
-        public static string BuildSystemPrompt(AegisState state, long now)
+        private static object[] ArrayAt(Dictionary<string, object> obj, string key)
         {
-            StringBuilder builder = new StringBuilder();
-            builder.Append("You are Aegis, a concise, practical personal secretary assistant running locally on the user's device. ");
-            builder.Append("Today is ").Append(TimeUtil.FormatDayLong(TimeUtil.MillsToLocal(now).Date)).Append(". ");
-            string name = (state.Settings.UserName ?? "").Trim();
-            if (name.Length > 0) builder.Append("The user's name is ").Append(name).Append(". ");
-            builder.Append("Answer in at most 120 words unless the user asks for detail. Be honest about uncertainty. ");
-            builder.Append("You cannot change tasks, calendar, projects or memories yourself. If the user asks for a change, tell them the exact command to say or type (for example: add task ...; complete ...; move ... to ...; worked on ... for 30 minutes; remember that ...). ");
-            builder.Append("Use only the local context below as facts about the user; do not invent commitments, memories or events.").Append("\n\n");
-
-            FocusSuggestion focus = FocusEngine.Suggest(state, now);
-            List<TaskItem> open = StateQuery.OpenTasks(state);
-            builder.Append("Local context:\n- Open tasks: ").Append(open.Count).Append("\n");
-            foreach (TaskItem task in open.OrderByDescending(t => PriorityEngine.Score(state, t, now)).Take(5))
-            {
-                PriorityBreakdown priority = PriorityEngine.Explain(state, task, now);
-                builder.Append("  • ").Append(task.Title).Append(" (").Append(priority.Label);
-                if (task.DueAt > 0) builder.Append(", due ").Append(TimeUtil.FormatDateTime(task.DueAt));
-                string projectTitle = StateQuery.ProjectTitle(state, task.ProjectId);
-                if (projectTitle.Length > 0) builder.Append(", project ").Append(projectTitle);
-                builder.Append(")\n");
-            }
-            List<RiskWarning> risks = RiskEngine.DetectAll(state, now, 7);
-            if (risks.Count > 0)
-            {
-                builder.Append("- Warnings:\n");
-                foreach (RiskWarning warning in risks.Take(3)) builder.Append("  • ").Append(warning.Detail).Append("\n");
-            }
-            if (focus.Warnings.Count == 0 && risks.Count == 0) builder.Append("- No urgent warnings.\n");
-            PlanResult plan = CapacityEngine.BuildPlan(state, now, 7);
-            builder.Append("- Capacity next 7 days: ").Append(plan.TotalDueMinutes).Append(" min due vs ").Append(plan.TotalAvailableMinutes).Append(" min free.\n");
-            List<MemoryItem> memories = state.Memories.Where(m => !m.Deleted).OrderByDescending(m => m.Pinned).ThenByDescending(m => m.Importance).Take(12).ToList();
-            if (memories.Count > 0)
-            {
-                builder.Append("- Saved long-term memories (user-authored, editable):\n");
-                foreach (MemoryItem memory in memories) builder.Append("  • [").Append(memory.Category).Append("] ").Append(memory.Title).Append(": ").Append(Trim(memory.Content, 240)).Append("\n");
-            }
-            List<BehavioralInsight> insights = BehaviorEngine.Analyze(state, now).Take(3).ToList();
-            if (insights.Count > 0)
-            {
-                builder.Append("- Recent behavioural patterns:\n");
-                foreach (BehavioralInsight insight in insights) builder.Append("  • ").Append(insight.Title).Append(": ").Append(insight.Detail).Append("\n");
-            }
-            return builder.ToString();
+            return Value(obj, key) as object[] ?? new object[0];
         }
+    }
+    internal sealed class DialogueMessage
+    {
+        public string Role, Text;
+        public DialogueMessage(string role, string text) { Role = role; Text = text.Length > 700 ? text.Substring(0, 700) : text; }
+    }
+
+    internal sealed class DialogueReply
+    {
+        public string Text, Tools;
+        public ParsedCommand Proposal;
     }
 }
