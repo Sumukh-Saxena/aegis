@@ -407,8 +407,57 @@ class ActivityCheckReceiver : BroadcastReceiver() {
         if (proactiveAlert != null) {
             NotificationHelper.showProactiveAlert(context, proactiveAlert!!.first, proactiveAlert!!.second)
         }
-        app.runAutoSyncIfDue()
+        val secretarySignals = app.withState { store -> SecretaryEngine.scan(store.state, now, null) }
+        app.dispatchSecretaryNotifications(secretarySignals, now)
         pending.finish()
+    }
+}
+
+/**
+ * Independent scheduler for background LAN synchronization and Google Calendar synchronization.
+ * Completely decoupled from [ActivityCheckScheduler] so disabling activity monitoring and proactive
+ * reminders never stops automatic synchronization.
+ */
+object BackgroundSyncScheduler {
+    private const val REQUEST_CODE = 6107
+    private const val INTERVAL_MS = 15L * 60L * 1000L
+
+    fun shouldRun(device: DeviceSettings): Boolean =
+        device.autoSyncEnabled || (device.autoGoogleSyncEnabled && device.googleConnected)
+
+    fun schedule(context: Context) {
+        val app = AegisApp.get(context)
+        val enabled = app.withState { shouldRun(it.device) }
+        val intent = Intent(context, BackgroundSyncReceiver::class.java)
+        val pending = PendingIntent.getBroadcast(
+            context,
+            REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val alarms = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        if (!enabled) {
+            alarms.cancel(pending)
+            return
+        }
+        val triggerAt = System.currentTimeMillis() + INTERVAL_MS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+        } else {
+            alarms.set(AlarmManager.RTC_WAKEUP, triggerAt, pending)
+        }
+    }
+}
+
+class BackgroundSyncReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val pending = goAsync()
+        val app = AegisApp.get(context)
+        BackgroundSyncScheduler.schedule(context)
+        app.runAutoSyncIfDue()
+        app.runAutoGoogleSyncIfDue {
+            pending.finish()
+        }
     }
 }
 

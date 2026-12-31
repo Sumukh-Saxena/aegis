@@ -58,15 +58,28 @@ ColorOS aggressively kills background apps and delays alarms unless explicitly p
 
 Aegis requests only `https://www.googleapis.com/auth/calendar.readonly` — it never modifies or deletes Google Calendar events.
 
+### Windows (Desktop OAuth + PKCE)
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or pick) a project.
 2. Enable the **Google Calendar API**.
 3. Configure the **OAuth consent screen** (External → Testing; add your own Gmail address as a test user).
 4. Create Credentials → **OAuth client ID** → Application type: **Desktop app**.
 5. Copy the **Client ID** and **Client Secret**.
-6. In Aegis (Windows **Settings → AI & Google**, Android **Settings → Optional AI & Google Calendar**), paste the Client ID, Client Secret, and Calendar ID (`primary` by default). Secrets are stored encrypted locally (DPAPI / Android Keystore).
+6. In Aegis (**Settings → AI & Google**), paste the Client ID, Client Secret, and Calendar ID (`primary` by default). Secrets are stored encrypted locally with Windows DPAPI.
 7. On the **Calendar** tab, click **Connect Google**. Your browser opens for consent using **OAuth 2.0 + PKCE (S256)**, redirects back to `http://127.0.0.1:<port>/` with CSRF state verification, and imports events from your configured window (default: past 7 days to next 30 days).
-8. **Important — Google Testing-Mode 7-Day Expiration:** While your Google Cloud OAuth consent screen is in **Testing** publishing status, refresh tokens expire automatically after **7 days** (requiring reconnection). For long-term unattended use on your personal account, either move the consent screen to **In production** (for personal use, Google allows unverified personal use with an explicit warning click-through) or reconnect weekly when Aegis surfaces the `HTTP 401` error.
-9. Manual events in Aegis are never overwritten or deleted by Google sync. All-day and transparent ("free") Google events are marked non-busy so they do not eat into scheduling capacity.
+
+### Android (Official Google Identity Services `AuthorizationClient`)
+Custom URI schemes (`com.aegis.voice:/oauth2redirect`) and loopback redirects are **not supported** by Google for Android OAuth clients. Aegis uses Google's official `AuthorizationClient` API (`com.google.android.gms:play-services-auth:22.0.0`):
+
+1. In the same Google Cloud project, create Credentials → **OAuth client ID** → Application type: **Android**.
+2. Enter the package name: `com.aegis.voice`.
+3. Add your APK's **SHA-1 signing certificate fingerprint** (for debug builds, run `keytool -list -v -keystore %USERPROFILE%\.android\debug.keystore -alias androiddebugkey -storepass android -keypass android`).
+4. No Client Secret or custom redirect URI is needed on Android.
+5. In Aegis on Android → **Calendar** tab → tap **Connect Google**. Google Play services handles consent securely and returns an access token for `calendar.readonly`.
+6. Background auto-sync runs independently via `BackgroundSyncReceiver` (even when activity tracking and proactive reminders are disabled). If authorization expires or is revoked, Aegis surfaces a reconnect notification and records the error in `LastGoogleSyncError`.
+
+### Important — Google Testing-Mode 7-Day Expiration
+- While your Google Cloud OAuth consent screen is in **Testing** publishing status, refresh tokens / grants expire automatically after **7 days**. For long-term unattended use on your personal account, either move the consent screen to **In production** (Google allows unverified personal use with an explicit warning click-through) or reconnect weekly when Aegis surfaces the reconnect prompt.
+- Manual events in Aegis are never overwritten or deleted by Google sync. All-day and transparent ("free") Google events are marked non-busy so they do not eat into scheduling capacity.
 
 ## 5. Cross-Device LAN Sync & Encrypted Backups
 

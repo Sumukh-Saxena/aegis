@@ -634,7 +634,9 @@ namespace Aegis.Windows
 
             FlowLayoutPanel bar = ButtonBar(
                 MakeButton("Refresh insights", delegate { RefreshAll(); }),
-                HintLabel("Behavioural analysis uses only your own tasks, work logs, activity samples and settings. Nothing here is hardcoded; insights appear when the data shows a pattern."));
+                MakeButton("What-if simulate", delegate { ShowSimulationDialog(); }),
+                MakeButton("Adaptive profile", delegate { ShowAdaptiveDialog(); }),
+                HintLabel("Behavioural analysis uses only your own tasks, work logs, activity samples and settings."));
             Label insightsHeading = new Label();
             insightsHeading.Text = "Behavioural insights";
             insightsHeading.Font = Ui.BoldFont;

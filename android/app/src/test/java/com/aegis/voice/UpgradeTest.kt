@@ -216,4 +216,25 @@ class UpgradeTest {
         val challenge = GoogleCalendarClient.computeCodeChallengeS256(verifier)
         assertEquals("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", challenge)
     }
+
+    @Test
+    fun backgroundSyncRunsIndependentlyOfActivityAndProactiveSettings() {
+        val dev = DeviceSettings()
+        dev.activityEnabled = false
+        dev.autoSyncEnabled = false
+        dev.autoGoogleSyncEnabled = false
+        dev.googleConnected = false
+        assertFalse(BackgroundSyncScheduler.shouldRun(dev))
+
+        dev.autoSyncEnabled = true
+        assertTrue(BackgroundSyncScheduler.shouldRun(dev))
+
+        dev.autoSyncEnabled = false
+        dev.autoGoogleSyncEnabled = true
+        dev.googleConnected = false
+        assertFalse(BackgroundSyncScheduler.shouldRun(dev))
+
+        dev.googleConnected = true
+        assertTrue(BackgroundSyncScheduler.shouldRun(dev))
+    }
 }

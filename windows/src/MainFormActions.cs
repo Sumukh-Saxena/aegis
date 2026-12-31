@@ -29,6 +29,9 @@ namespace Aegis.Windows
         private int _autoSyncBackoffSeconds = 60;
         private long _nextAutoGoogleSyncAt;
         private long _lastRecurrenceCheckAt;
+        private long _lastSecretaryScanAt;
+        private List<CalendarEvent> _lastCalendarSnapshot;
+        private readonly HashSet<string> _notifiedSecretaryKeys = new HashSet<string>();
 
         private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
         {
@@ -607,6 +610,27 @@ namespace Aegis.Windows
                     }
                 }
 
+                // Autonomous secretary scan (calendar conflicts, freed blocks, pre-meeting briefings,
+                // newly urgent deadlines, approaching neglect, recovery plans).
+                if (_lastSecretaryScanAt == 0 || now - _lastSecretaryScanAt >= 900000L)
+                {
+                    _lastSecretaryScanAt = now;
+                    string todayKey = TimeUtil.DateKey(now);
+                    List<SecretarySignal> signals = SecretaryEngine.Scan(_store.State, now, _lastCalendarSnapshot);
+                    foreach (SecretarySignal sig in signals.Where(s => s.Severity >= 2).Take(3))
+                    {
+                        string key = todayKey + "|" + sig.Kind + "|" + (String.IsNullOrEmpty(sig.TargetId) ? sig.Title : sig.TargetId);
+                        if (_notifiedSecretaryKeys.Add(key))
+                        {
+                            string msg = sig.Title + ": " + sig.Detail + " " + sig.SuggestedAction;
+                            if (proactiveText == null) proactiveText = msg;
+                            if (trayText == null) { trayTitle = "Aegis secretary"; trayText = msg; }
+                            if (speakText == null && _store.Device.SpeakReminders) speakText = msg;
+                        }
+                    }
+                    _lastCalendarSnapshot = SnapshotCalendarEventsLocked(_store.State);
+                }
+
                 if (dirtyState) _store.SaveState();
                 if (dirtyDevice) _store.SaveDevice();
             }
@@ -957,19 +981,78 @@ namespace Aegis.Windows
                 return;
             }
             int changed;
+            List<SecretarySignal> postSyncSignals = new List<SecretarySignal>();
             lock (_stateGate)
             {
                 long now = TimeUtil.Now();
+                List<CalendarEvent> previousEvents = SnapshotCalendarEventsLocked(_store.State);
                 changed = GoogleCalendarSync.Apply(_store.State, fetched, _store.Device.GoogleCalendarId, now, windowStart, windowEnd);
                 _store.Device.GoogleConnected = true;
                 _store.Device.LastGoogleSyncAt = now;
+                _store.Device.LastGoogleSyncError = "";
                 _store.SaveState();
                 _store.SaveDevice();
+                postSyncSignals = SecretaryEngine.Scan(_store.State, now, previousEvents);
+                _lastCalendarSnapshot = SnapshotCalendarEventsLocked(_store.State);
             }
-            string message = successPrefix + " " + fetched.Count + " event(s) in the window (past 7 days + next 30 days), " + changed + " change(s) applied. All-day Google events are imported as non-busy reminders.";
+            string message = successPrefix + " " + fetched.Count + " event(s) in the window (past 7 days + next 30 days), " + changed + " change(s) applied."
+                + (postSyncSignals.Count > 0 ? " " + postSyncSignals.Count + " secretary signal(s) detected." : "");
             SetStatus(message);
             AppendTranscript("Aegis", message, Color.DarkSlateBlue);
+            foreach (SecretarySignal sig in postSyncSignals.Where(s => s.Severity >= 2).Take(3))
+            {
+                AppendTranscript("Aegis — secretary", sig.Title + ": " + sig.Detail + " " + sig.SuggestedAction, Color.DarkOrange);
+            }
             RefreshAll();
+        }
+
+        private static List<CalendarEvent> SnapshotCalendarEventsLocked(AegisState state)
+        {
+            return state.Events.Select(e => new CalendarEvent
+            {
+                Id = e.Id,
+                Title = e.Title,
+                StartAt = e.StartAt,
+                EndAt = e.EndAt,
+                AllDay = e.AllDay,
+                Busy = e.Busy,
+                Deleted = e.Deleted
+            }).ToList();
+        }
+
+        private void ShowSimulationDialog()
+        {
+            string title;
+            if (!TextPromptDialog.Ask(this, "What-if simulation", "Proposed commitment title:", "New project", false, out title)) return;
+            string minsRaw;
+            if (!TextPromptDialog.Ask(this, "What-if simulation", "Total estimated minutes over the next 7 days:", "180", false, out minsRaw)) return;
+            int mins;
+            if (!Int32.TryParse(minsRaw.Trim(), out mins) || mins < 15) mins = 120;
+            SimulationResult sim;
+            lock (_stateGate)
+            {
+                sim = SimulationEngine.Evaluate(_store.State, new SimulationScenario
+                {
+                    Kind = "add_project",
+                    Title = String.IsNullOrWhiteSpace(title) ? "Proposed commitment" : title.Trim(),
+                    AddedMinutes = mins
+                }, TimeUtil.Now());
+            }
+            AppendTranscript("Aegis — simulation", sim.Summary, sim.Feasible ? Color.DarkGreen : Color.DarkOrange);
+            Ui.Info(this, sim.Summary);
+        }
+
+        private void ShowAdaptiveDialog()
+        {
+            AdaptiveProfile profile;
+            lock (_stateGate) { profile = AdaptiveEngine.Compute(_store.State, TimeUtil.Now()); }
+            string msg = "Confidence: " + profile.Confidence + " (n=" + profile.SampleCount + ")" + Environment.NewLine
+                + "Estimate multiplier: ×" + profile.EstimateMultiplier + Environment.NewLine
+                + "Completion rate: " + ((int)Math.Round(profile.CompletionRate * 100)) + "%" + Environment.NewLine
+                + "Suggested daily capacity: " + profile.SuggestedDailyCapacityMinutes + " min" + Environment.NewLine
+                + "Suggested buffer: " + profile.SuggestedBufferMinutes + " min" + Environment.NewLine + Environment.NewLine
+                + String.Join(Environment.NewLine, profile.Notes.Select(n => "• " + n).ToArray());
+            Ui.Info(this, msg);
         }
 
         private void DisconnectGoogle()

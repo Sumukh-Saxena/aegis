@@ -473,6 +473,54 @@ object EntityDialogs {
             .show()
     }
 
+    fun showSeriesEditor(
+        context: Context,
+        onSaved: (RecurringSeries) -> Unit,
+    ) {
+        val now = TimeUtil.now()
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(context.dp(18), context.dp(8), context.dp(18), 0)
+        }
+        val titleInput = UiStyle.textField(context, "Recurring commitment title", "")
+        val rules = listOf("daily", "weekdays", "weekly", "monthly", "weekly:MON,WED,FRI")
+        val ruleSpinner = UiStyle.spinner(context, rules, 0)
+        val estimateInput = UiStyle.textField(context, "Estimate per occurrence (min)", "30").apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val policies = listOf("skip", "carry", "accumulate", "review")
+        val policySpinner = UiStyle.spinner(context, policies, 0)
+        container.addView(UiStyle.muted(context, "Title"))
+        container.addView(titleInput)
+        container.addView(UiStyle.muted(context, "Schedule rule"))
+        container.addView(ruleSpinner)
+        container.addView(UiStyle.muted(context, "Minutes per occurrence"))
+        container.addView(estimateInput)
+        container.addView(UiStyle.muted(context, "Missed-occurrence policy"))
+        container.addView(policySpinner)
+
+        AlertDialog.Builder(context)
+            .setTitle("New recurring series")
+            .setView(container)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Create") { _, _ ->
+                val title = titleInput.text.toString().trim()
+                if (title.isEmpty()) return@setPositiveButton
+                val series = RecurringSeries().apply {
+                    this.title = title
+                    this.recurrence = ruleSpinner.selectedItem.toString()
+                    this.estimateMinutes = (estimateInput.text.toString().toIntOrNull() ?: 30).coerceAtLeast(5)
+                    this.missedPolicy = policySpinner.selectedItem.toString()
+                    this.startDate = TimeUtil.dateKey(now)
+                    this.dueMinuteOfDay = 18 * 60
+                    this.createdAt = now
+                    this.updatedAt = now
+                }
+                onSaved(series)
+            }
+            .show()
+    }
+
     fun showPassphraseDialog(context: Context, title: String, confirmTwice: Boolean, onResult: (String) -> Unit) {
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -621,11 +669,13 @@ object EntityDialogs {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         val councilLlm = CheckBox(activity).apply { text = "Add AI advisor voice to Council mode"; isChecked = d.councilUseLlm }
-        val googleClientId = UiStyle.textField(activity, "Google OAuth Desktop Client ID", d.googleClientId)
-        val googleClientSecret = UiStyle.textField(activity, "Google OAuth Client Secret", sec.googleClientSecret).apply {
+        val googleClientId = UiStyle.textField(activity, "Android/Desktop OAuth Client ID (optional for Play Services)", d.googleClientId)
+        val googleClientSecret = UiStyle.textField(activity, "Client Secret (Desktop only; blank for Android)", sec.googleClientSecret).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         val googleCalId = UiStyle.textField(activity, "primary", d.googleCalendarId)
+        val autoGoogleCheck = CheckBox(activity).apply { text = "Auto-sync Google Calendar in background"; isChecked = d.autoGoogleSyncEnabled }
+        val googleInterval = numField(d.googleSyncIntervalMinutes)
         container.addView(llmEnabled)
         addLabeled("LLM Base URL", llmBaseUrl)
         addLabeled("LLM Model", llmModel)
@@ -634,6 +684,8 @@ object EntityDialogs {
         addLabeled("Google Client ID", googleClientId)
         addLabeled("Google Client Secret (encrypted)", googleClientSecret)
         addLabeled("Google Calendar ID", googleCalId)
+        container.addView(autoGoogleCheck)
+        addLabeled("Google sync interval (minutes)", googleInterval)
 
         // Sync & Backup
         container.addView(UiStyle.heading(activity, "Sync & Encrypted Backup", 15f))
@@ -714,6 +766,8 @@ object EntityDialogs {
                         dev.councilUseLlm = councilLlm.isChecked
                         dev.googleClientId = googleClientId.text.toString().trim()
                         dev.googleCalendarId = googleCalId.text.toString().trim().ifEmpty { "primary" }
+                        dev.autoGoogleSyncEnabled = autoGoogleCheck.isChecked
+                        dev.googleSyncIntervalMinutes = (googleInterval.text.toString().toIntOrNull() ?: 30).coerceIn(5, 1440)
                         dev.syncServerEnabled = syncServerCheck.isChecked
                         dev.autoSyncEnabled = autoSyncCheck.isChecked
                         dev.syncIntervalMinutes = (syncInterval.text.toString().toIntOrNull() ?: 5).coerceIn(1, 1440)

@@ -63,10 +63,7 @@ class MainActivity : Activity() {
     private var syncBusy = false
     private var googleBusy = false
     private var backupBusy = false
-    private var pendingOAuthState: String? = null
-    private var pendingOAuthVerifier: String? = null
-    private var pendingOAuthClientId: String? = null
-    private var pendingOAuthCalendarId: String? = null
+    private var pendingGoogleCalendarId: String = "primary"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,14 +81,12 @@ class MainActivity : Activity() {
             NotificationHelper.showQuickVoice(this)
         }
         handleVoiceLaunchIntent()
-        handleOAuthRedirectIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleVoiceLaunchIntent()
-        handleOAuthRedirectIntent(intent)
     }
 
     override fun onResume() {
@@ -237,7 +232,9 @@ class MainActivity : Activity() {
             val open = StateQuery.openTasks(store.state)
             val overdueCount = open.count { it.dueAt > 0 && it.dueAt < now }
             val plan = CapacityEngine.buildPlan(store.state, now, 7)
-            f to "${open.size} open • ${overdueCount} overdue • ${plan.totalDueMinutes}m due / ${plan.totalAvailableMinutes}m free (7d)"
+            val conflicts = store.state.syncConflicts.count { !it.deleted && !it.resolved }
+            val conflictPart = if (conflicts > 0) " • $conflicts conflict(s)" else ""
+            f to "${open.size} open • ${overdueCount} overdue • ${plan.totalDueMinutes}m due / ${plan.totalAvailableMinutes}m free (7d)$conflictPart"
         }
 
         val focusCard = UiStyle.card(this, UiStyle.PRIMARY_SOFT, UiStyle.BORDER)
@@ -248,6 +245,11 @@ class MainActivity : Activity() {
         if (focus.warnings.isNotEmpty()) {
             focusCard.addView(UiStyle.spacer(this, 0, 6))
             focusCard.addView(UiStyle.badge(this, "⚠ " + focus.warnings.first().title, UiStyle.WARN, UiStyle.WARN_BG))
+        }
+        val activeSignals = app.withState { store -> SecretaryEngine.scan(store.state, now, null).take(2) }
+        for (sig in activeSignals) {
+            focusCard.addView(UiStyle.spacer(this, 0, 4))
+            focusCard.addView(UiStyle.muted(this, "• ${sig.title}: ${sig.detail}", 11.5f))
         }
         contentContainer.addView(focusCard, UiStyle.matchWidth(10, this))
 
@@ -329,6 +331,19 @@ class MainActivity : Activity() {
                 }
                 app.rescheduleAll()
                 setStatus("Added task '${task.title}'.")
+                renderCurrentTab()
+            }
+        })
+        topRow.addView(UiStyle.spacer(this, 6))
+        topRow.addView(UiStyle.secondaryButton(this, "+ Series") {
+            EntityDialogs.showSeriesEditor(this) { series ->
+                app.withState { store ->
+                    store.state.recurringSeries.add(series)
+                    RecurrenceEngine.materialize(store.state, TimeUtil.now(), 7)
+                    store.saveState()
+                }
+                app.rescheduleAll()
+                setStatus("Created recurring series '${series.title}'.")
                 renderCurrentTab()
             }
         })
@@ -908,6 +923,17 @@ class MainActivity : Activity() {
         councilButtons.addView(UiStyle.secondaryButton(this, "What-if simulate") {
             showSimulationDialog()
         })
+        councilButtons.addView(UiStyle.spacer(this, 8))
+        councilButtons.addView(UiStyle.secondaryButton(this, "Adaptive") {
+            val profile = app.withState { store -> AdaptiveEngine.compute(store.state, TimeUtil.now()) }
+            val msg = "Confidence: ${profile.confidence} (n=${profile.sampleCount})\n" +
+                "Estimate multiplier: ×${profile.estimateMultiplier}\n" +
+                "Completion rate: ${Math.round(profile.completionRate * 100)}%\n" +
+                "Suggested daily cap: ${profile.suggestedDailyCapacityMinutes} min\n" +
+                "Suggested buffer: ${profile.suggestedBufferMinutes} min\n\n" +
+                profile.notes.joinToString("\n• ", prefix = if (profile.notes.isNotEmpty()) "• " else "")
+            UiStyle.info(this, "Adaptive capacity profile", msg)
+        })
         councilCard.addView(councilButtons)
         contentContainer.addView(councilCard, UiStyle.matchWidth(10, this))
 
@@ -1207,148 +1233,92 @@ class MainActivity : Activity() {
 
     private fun connectGoogle() {
         if (googleBusy) return
-        val (clientId, clientSecret, calendarId) = app.withState { store ->
-            Triple(
-                store.device.googleClientId.trim(),
-                store.secrets.googleClientSecret,
-                store.device.googleCalendarId.ifBlank { "primary" },
-            )
-        }
-        if (clientId.isEmpty()) {
-            UiStyle.info(
-                this,
-                "Google OAuth needed",
-                "Enter your Google OAuth Client ID in Settings first.\n\n• Android OAuth client (recommended, no secret needed): redirect com.aegis.voice:/oauth2redirect.\n• Desktop OAuth client (with secret): uses loopback 127.0.0.1 redirect.",
-            )
-            return
-        }
-        // Native Android OAuth client (no client secret): use custom-scheme redirect + PKCE S256.
-        if (clientSecret.isEmpty()) {
-            val state = UUID.randomUUID().toString().replace("-", "")
-            val verifier = GoogleCalendarClient.generateCodeVerifier()
-            val challenge = GoogleCalendarClient.computeCodeChallengeS256(verifier)
-            pendingOAuthState = state
-            pendingOAuthVerifier = verifier
-            pendingOAuthClientId = clientId
-            pendingOAuthCalendarId = calendarId
-            googleBusy = true
-            setStatus("Opening browser for Google Calendar sign-in (PKCE)…")
-            val authUrl = GoogleCalendarClient.buildAuthUrl(clientId, ANDROID_OAUTH_REDIRECT, state, challenge)
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
-            } catch (e: Exception) {
-                googleBusy = false
-                setStatus("Could not open browser: ${e.message}")
-            }
-            return
-        }
+        val calendarId = app.withState { store -> store.device.googleCalendarId.ifBlank { "primary" } }
+        pendingGoogleCalendarId = calendarId
         googleBusy = true
-        setStatus("Opening browser for Google Calendar sign-in…")
-        worker.execute {
-            try {
-                LoopbackOAuthListener().use { listener ->
-                    val expectedState = UUID.randomUUID().toString().replace("-", "")
-                    val codeVerifier = GoogleCalendarClient.generateCodeVerifier()
-                    val codeChallenge = GoogleCalendarClient.computeCodeChallengeS256(codeVerifier)
-                    val authUrl = GoogleCalendarClient.buildAuthUrl(clientId, listener.redirectUri, expectedState, codeChallenge)
-                    runOnUiThread {
-                        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))) }
-                        catch (e: Exception) { setStatus("Could not open browser: ${e.message}") }
-                    }
-                    val oauth = listener.waitForCode(180000)
-                    if (oauth.error.isNotEmpty()) throw GoogleCalendarException("Sign-in refused: ${oauth.error}")
-                    if (oauth.state != expectedState) throw GoogleCalendarException("OAuth state mismatch; please try again.")
-                    val now = TimeUtil.now()
-                    val token = GoogleCalendarClient.exchangeCode(clientId, clientSecret, oauth.code, listener.redirectUri, now, codeVerifier)
-                    app.withState { store ->
-                        store.secrets.googleAccessToken = token.accessToken
-                        if (token.refreshToken.isNotEmpty()) store.secrets.googleRefreshToken = token.refreshToken
-                        store.secrets.googleTokenExpiresAt = token.expiresAt
-                        store.saveSecrets()
-                    }
-                    val wStart = now - 7L * 86400000L
-                    val wEnd = now + 30L * 86400000L
-                    val fetched = GoogleCalendarClient.fetchEvents(token.accessToken, calendarId, wStart, wEnd)
-                    finishGoogleSync(fetched, wStart, wEnd, "Connected Google Calendar.")
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    googleBusy = false
-                    setStatus("Google connect failed: ${e.message}")
-                    addTranscript("Aegis", "Google connect failed: ${e.message}", UiStyle.DANGER)
-                    renderCurrentTab()
-                }
-            }
-        }
+        setStatus("Requesting read-only Google Calendar authorization (Play services)…")
+        GoogleAuthAndroid.authorizeInteractive(
+            this,
+            REQUEST_GOOGLE_AUTH,
+            onToken = { accessToken ->
+                fetchGoogleEventsWithToken(accessToken, calendarId, "Connected Google Calendar.")
+            },
+            onError = { message ->
+                googleBusy = false
+                withGoogleError(message)
+                setStatus(message)
+                addTranscript("Aegis", message, UiStyle.DANGER)
+                renderCurrentTab()
+            },
+        )
     }
 
     private fun syncGoogle() {
         if (googleBusy) return
-        val googleCfg = app.withState { store ->
-            arrayOf<Any>(
-                store.device.googleClientId.trim(),
-                store.secrets.googleClientSecret,
-                store.device.googleCalendarId.ifBlank { "primary" },
-                store.secrets.googleRefreshToken,
-                store.secrets.googleAccessToken,
-                GoogleCalendarClient.needsRefresh(store.secrets, TimeUtil.now()),
-            )
-        }
-        val clientId = googleCfg[0] as String
-        val clientSecret = googleCfg[1] as String
-        val calendarId = googleCfg[2] as String
-        val refreshToken = googleCfg[3] as String
-        val accessToken = googleCfg[4] as String
-        val needsRefresh = googleCfg[5] as Boolean
-        if (refreshToken.isEmpty()) {
-            UiStyle.info(this, "Reconnect Google", "No refresh token stored. Disconnect and reconnect Google Calendar.")
-            return
-        }
+        val calendarId = app.withState { store -> store.device.googleCalendarId.ifBlank { "primary" } }
         googleBusy = true
         setStatus("Syncing Google Calendar…")
+        GoogleAuthAndroid.tryGetAccessTokenSilent(
+            this,
+            onToken = { accessToken ->
+                fetchGoogleEventsWithToken(accessToken, calendarId, "Google Calendar synced.")
+            },
+            onAuthRequired = { message ->
+                googleBusy = false
+                withGoogleError(message)
+                setStatus(message)
+                addTranscript("Aegis", message, UiStyle.WARN)
+                UiStyle.confirm(this, "Reconnect Google Calendar", message, "Reconnect") {
+                    connectGoogle()
+                }
+                renderCurrentTab()
+            },
+            onError = { message ->
+                googleBusy = false
+                withGoogleError(message)
+                setStatus(message)
+                renderCurrentTab()
+            },
+        )
+    }
+
+    private fun fetchGoogleEventsWithToken(accessToken: String, calendarId: String, prefix: String) {
         worker.execute {
             try {
                 val now = TimeUtil.now()
-                val token = if (needsRefresh || accessToken.isEmpty()) {
-                    val refreshed = GoogleCalendarClient.refreshAccessToken(clientId, clientSecret, refreshToken, now)
-                    app.withState { store ->
-                        store.secrets.googleAccessToken = refreshed.accessToken
-                        if (refreshed.refreshToken.isNotEmpty()) store.secrets.googleRefreshToken = refreshed.refreshToken
-                        store.secrets.googleTokenExpiresAt = refreshed.expiresAt
-                        store.saveSecrets()
-                    }
-                    refreshed.accessToken
-                } else accessToken
-                val wStart = now - 7L * 86400000L
-                val wEnd = now + 30L * 86400000L
-                val fetched = GoogleCalendarClient.fetchEvents(token, calendarId, wStart, wEnd)
-                finishGoogleSync(fetched, wStart, wEnd, "Google Calendar synced.")
-            } catch (e: Exception) {
+                val (pastDays, futureDays) = app.withState { store ->
+                    store.state.settings.calendarPastDays to store.state.settings.calendarFutureDays
+                }
+                val wStart = now - pastDays * 86400000L
+                val wEnd = now + futureDays * 86400000L
+                val fetched = GoogleCalendarClient.fetchEvents(accessToken, calendarId, wStart, wEnd)
+                val signals = app.applyGoogleEventsAndScan(fetched, calendarId, now, wStart, wEnd)
+                app.dispatchSecretaryNotifications(signals, now)
+                app.rescheduleAll()
                 runOnUiThread {
                     googleBusy = false
-                    setStatus("Google sync failed: ${e.message}")
+                    val msg = "$prefix ${fetched.size} event(s) synced" + (if (signals.isNotEmpty()) ", ${signals.size} secretary signal(s)." else ".")
+                    addTranscript("Aegis", msg, UiStyle.SUCCESS)
+                    setStatus(msg)
+                    renderCurrentTab()
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                withGoogleError(msg)
+                runOnUiThread {
+                    googleBusy = false
+                    setStatus("Google sync failed: $msg")
+                    addTranscript("Aegis", "Google sync failed: $msg", UiStyle.DANGER)
                     renderCurrentTab()
                 }
             }
         }
     }
 
-    private fun finishGoogleSync(fetched: List<GoogleEvent>, wStart: Long, wEnd: Long, prefix: String) {
-        val changed = app.withState { store ->
-            val now = TimeUtil.now()
-            val c = GoogleCalendarSync.apply(store.state, fetched, store.device.googleCalendarId, now, wStart, wEnd)
-            store.device.googleConnected = true
-            store.device.lastGoogleSyncAt = now
-            store.saveState()
+    private fun withGoogleError(message: String) {
+        app.withState { store ->
+            store.device.lastGoogleSyncError = message
             store.saveDevice()
-            c
-        }
-        runOnUiThread {
-            googleBusy = false
-            val msg = "$prefix ${fetched.size} event(s), $changed change(s) applied."
-            addTranscript("Aegis", msg, UiStyle.SUCCESS)
-            setStatus(msg)
-            renderCurrentTab()
         }
     }
 
@@ -1387,6 +1357,28 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_GOOGLE_AUTH) {
+            if (resultCode != RESULT_OK) {
+                googleBusy = false
+                setStatus("Google Calendar authorization was cancelled.")
+                return
+            }
+            try {
+                val token = GoogleAuthAndroid.extractAccessTokenFromIntent(this, data)
+                if (token.isNullOrBlank()) {
+                    googleBusy = false
+                    setStatus("Google authorization did not return an access token.")
+                    return
+                }
+                fetchGoogleEventsWithToken(token, pendingGoogleCalendarId, "Connected Google Calendar.")
+            } catch (e: Exception) {
+                googleBusy = false
+                val msg = e.message ?: e.javaClass.simpleName
+                withGoogleError(msg)
+                setStatus("Google authorization error: $msg")
+            }
+            return
+        }
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
@@ -1571,57 +1563,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun handleOAuthRedirectIntent(incoming: Intent?) {
-        val data = incoming?.data ?: return
-        if (data.scheme != "com.aegis.voice" || data.path != "/oauth2redirect") return
-        val expectedState = pendingOAuthState ?: return
-        val verifier = pendingOAuthVerifier ?: return
-        val clientId = pendingOAuthClientId ?: return
-        val calendarId = pendingOAuthCalendarId ?: "primary"
-        pendingOAuthState = null
-        pendingOAuthVerifier = null
-        pendingOAuthClientId = null
-        pendingOAuthCalendarId = null
-
-        val error = data.getQueryParameter("error")
-        if (!error.isNullOrEmpty()) {
-            googleBusy = false
-            setStatus("Google sign-in refused: $error")
-            return
-        }
-        val state = data.getQueryParameter("state") ?: ""
-        val code = data.getQueryParameter("code") ?: ""
-        if (state != expectedState || code.isEmpty()) {
-            googleBusy = false
-            setStatus("Google OAuth state mismatch or missing code; please try again.")
-            return
-        }
-        setStatus("Completing Google Calendar authorization…")
-        worker.execute {
-            try {
-                val now = TimeUtil.now()
-                val token = GoogleCalendarClient.exchangeCode(clientId, "", code, ANDROID_OAUTH_REDIRECT, now, verifier)
-                app.withState { store ->
-                    store.secrets.googleAccessToken = token.accessToken
-                    if (token.refreshToken.isNotEmpty()) store.secrets.googleRefreshToken = token.refreshToken
-                    store.secrets.googleTokenExpiresAt = token.expiresAt
-                    store.saveSecrets()
-                }
-                val wStart = now - 7L * 86400000L
-                val wEnd = now + 30L * 86400000L
-                val fetched = GoogleCalendarClient.fetchEvents(token.accessToken, calendarId, wStart, wEnd)
-                finishGoogleSync(fetched, wStart, wEnd, "Connected Google Calendar (Android PKCE).")
-            } catch (e: Exception) {
-                runOnUiThread {
-                    googleBusy = false
-                    setStatus("Google connect failed: ${e.message}")
-                    addTranscript("Aegis", "Google connect failed: ${e.message}", UiStyle.DANGER)
-                    renderCurrentTab()
-                }
-            }
-        }
-    }
-
     private fun handleVoiceLaunchIntent() {
         if (intent?.getBooleanExtra(EXTRA_START_VOICE, false) == true) {
             intent.removeExtra(EXTRA_START_VOICE)
@@ -1640,7 +1581,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val EXTRA_START_VOICE = "startVoice"
-        const val ANDROID_OAUTH_REDIRECT = "com.aegis.voice:/oauth2redirect"
+        private const val REQUEST_GOOGLE_AUTH = 705
         private const val REQUEST_PERMISSION = 701
         private const val REQUEST_IMPORT_ROADMAP = 702
         private const val REQUEST_EXPORT_BACKUP = 703

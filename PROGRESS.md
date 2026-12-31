@@ -46,17 +46,30 @@ Last updated: 2026-12-31 (session 4 — Reliability, Intelligence & Autonomy Upg
 - [x] **Automatic sync on Android:** `AegisApp.runAutoSyncIfDue()` wired into `ActivityCheckReceiver` with exponential backoff and `lastSyncError` persistence.
 - [x] **Manufacturer independence:** All Android background scheduling, usage stats, notifications, and OAuth flows rely solely on standard Android framework APIs; ColorOS guidance in `docs/SETUP_GUIDE.md` is purely optional user-settings advice.
 
+## Targeted Final Correction (Session 4b)
+
+- [x] **Official Android Google OAuth (`AuthorizationClient`):** Removed unsupported custom URI scheme (`com.aegis.voice:/oauth2redirect`). Added `com.google.android.gms:play-services-auth:22.0.0` and `GoogleAuthAndroid.kt` wrapping `Identity.getAuthorizationClient` (`authorizeInteractive` + `tryGetAccessTokenSilent` + `extractAccessTokenFromIntent`), requesting only `calendar.readonly`.
+- [x] **Automatic Google Calendar sync on Android:** Added `AegisApp.runAutoGoogleSyncIfDue()` with silent Play Services token lookup, exponential backoff, `lastGoogleSyncError` tracking, and reconnect notification on revocation/expiration. Wired Auto-sync Google Calendar toggle + interval into Android Settings (`EntityDialogs.kt`).
+- [x] **Decoupled background sync scheduler:** Added `BackgroundSyncScheduler` / `BackgroundSyncReceiver` (`Notifications.kt`, registered in `AndroidManifest.xml`), completely independent of `activityEnabled` and `proactiveReminders`. Regression test added in `UpgradeTest.kt`.
+- [x] **Production `SecretaryEngine` wiring:**
+  - Windows `MainFormActions.cs`: called in `Timer_Tick` (15-min throttle, deduplicated per signal/day) and immediately after Google Calendar sync (`OnGoogleFinished`) with previous-event snapshot diffing.
+  - Android `Notifications.kt` / `AegisApp.kt` / `MainActivity.kt`: called in `ActivityCheckReceiver`, immediately after Google Calendar sync (`applyGoogleEventsAndScan`), and displayed on the **Now** tab alongside unresolved `SyncConflict` count.
+- [x] **UI exposure on both platforms:**
+  - Windows `MainForm.cs` / `MainFormActions.cs`: added **What-if simulate** and **Adaptive profile** buttons on the Insights & Decisions tab.
+  - Android `MainActivity.kt` / `EntityDialogs.kt`: added **+ Series** recurring series dialog on Tasks tab, **Adaptive** profile dialog on Insights tab, and **Auto-sync Google Calendar** settings.
+- [x] **Docs updated:** `docs/SETUP_GUIDE.md` updated with official Android `AuthorizationClient` setup (package `com.aegis.voice` + SHA-1 fingerprint) and decoupled background sync behavior.
+
 ## Measured Deliverables
 
-- **Windows executable:** `D:\AEGIS\windows\bin\Aegis.exe` — **452,608 bytes** (~442 KB)
-- **Android debug APK:** `D:\AEGIS\android\app\build\outputs\apk\debug\app-debug.apk` — **1,245,564 bytes** (~1.19 MB)
+- **Windows executable:** `D:\AEGIS\windows\bin\Aegis.exe` — **455,680 bytes** (~445 KB)
+- **Android debug APK:** `D:\AEGIS\android\app\build\outputs\apk\debug\app-debug.apk` — **3,504,745 bytes** (~3.34 MB, includes `play-services-auth:22.0.0`)
 
 ## Verification Results
 
-- **Android unit tests (`testDebugUnitTest`):** **35/35 passed, 0 failures, 0 errors, 0 skipped**
+- **Android unit tests (`testDebugUnitTest`):** **36/36 passed, 0 failures, 0 errors, 0 skipped**
   - `CoreCommandTest`: 7/7
   - `EngineBehaviorTest`: 8/8
   - `GoogleCalendarTest`: 4/4
   - `SyncStoreTest`: 7/7
-  - `UpgradeTest`: 9/9
+  - `UpgradeTest`: 10/10
 - **Windows core tests (`windows\build.ps1 -Test`):** **489 checks passed, 0 failures**.

@@ -20,8 +20,11 @@ class AegisApp : Application() {
     @Volatile var lastSyncStatus: String = "Sync server stopped."
         private set
     @Volatile var syncBusy: Boolean = false
+    @Volatile var googleSyncBusy: Boolean = false
     @Volatile private var nextAutoSyncAt: Long = 0L
     @Volatile private var autoSyncBackoffSeconds: Int = 60
+    @Volatile private var nextAutoGoogleSyncAt: Long = 0L
+    @Volatile private var autoGoogleBackoffSeconds: Int = 300
     var onSyncStatusChanged: ((String) -> Unit)? = null
 
     override fun onCreate() {
@@ -83,6 +86,13 @@ class AegisApp : Application() {
         get() = uiPrefs.getString(KEY_LAST_PROACTIVE_DATE, "") ?: ""
         set(value) = uiPrefs.edit().putString(KEY_LAST_PROACTIVE_DATE, value).apply()
 
+    fun shouldNotifySecretarySignal(key: String, today: String): Boolean {
+        val storedKey = "secretary_sig_$key"
+        if (uiPrefs.getString(storedKey, "") == today) return false
+        uiPrefs.edit().putString(storedKey, today).apply()
+        return true
+    }
+
     inline fun <T> withState(block: (LocalStore) -> T): T = synchronized(stateGate) { block(store) }
 
     fun saveStateAndReschedule() {
@@ -97,6 +107,7 @@ class AegisApp : Application() {
             ReminderScheduler.rescheduleAll(this)
             BriefingScheduler.schedule(this)
             ActivityCheckScheduler.schedule(this)
+            BackgroundSyncScheduler.schedule(this)
         } catch (exception: Exception) {
             store.log("Alarm reschedule failed: " + (exception.message ?: exception.javaClass.simpleName))
         }
@@ -201,6 +212,115 @@ class AegisApp : Application() {
                 syncBusy = false
             }
         }.start()
+    }
+
+    /**
+     * Runs automatic Google Calendar synchronization in the background when enabled & connected.
+     * Uses Google Identity Services AuthorizationClient silently (never shows UI). If re-consent
+     * is required, records a clear error in [DeviceSettings.lastGoogleSyncError] and notifies the user.
+     */
+    fun runAutoGoogleSyncIfDue(onComplete: (() -> Unit)? = null) {
+        if (googleSyncBusy) { onComplete?.invoke(); return }
+        val now = TimeUtil.now()
+        if (now < nextAutoGoogleSyncAt) { onComplete?.invoke(); return }
+        val cfg = withState { store ->
+            arrayOf<Any>(
+                store.device.autoGoogleSyncEnabled,
+                store.device.googleConnected,
+                store.device.googleCalendarId.ifBlank { "primary" },
+                store.device.googleSyncIntervalMinutes,
+                store.state.settings.calendarPastDays,
+                store.state.settings.calendarFutureDays,
+            )
+        }
+        val enabled = cfg[0] as Boolean
+        val connected = cfg[1] as Boolean
+        val calendarId = cfg[2] as String
+        val intervalMin = cfg[3] as Int
+        val pastDays = cfg[4] as Int
+        val futureDays = cfg[5] as Int
+        if (!enabled || !connected) { onComplete?.invoke(); return }
+
+        nextAutoGoogleSyncAt = now + Math.max(300, intervalMin * 60) * 1000L
+        googleSyncBusy = true
+
+        GoogleAuthAndroid.tryGetAccessTokenSilent(
+            this,
+            onToken = { accessToken ->
+                Thread {
+                    try {
+                        val tNow = TimeUtil.now()
+                        val wStart = tNow - pastDays * 86400000L
+                        val wEnd = tNow + futureDays * 86400000L
+                        val fetched = GoogleCalendarClient.fetchEvents(accessToken, calendarId, wStart, wEnd)
+                        val signals = applyGoogleEventsAndScan(fetched, calendarId, tNow, wStart, wEnd)
+                        autoGoogleBackoffSeconds = 300
+                        reportSyncStatus("Google Calendar auto-synced (${fetched.size} events).")
+                        dispatchSecretaryNotifications(signals, tNow)
+                    } catch (e: Exception) {
+                        recordGoogleSyncFailure(e.message ?: e.javaClass.simpleName)
+                    } finally {
+                        googleSyncBusy = false
+                        onComplete?.invoke()
+                    }
+                }.start()
+            },
+            onAuthRequired = { msg ->
+                recordGoogleSyncFailure(msg)
+                NotificationHelper.showProactiveAlert(this, "Google Calendar reconnect needed", msg)
+                googleSyncBusy = false
+                onComplete?.invoke()
+            },
+            onError = { msg ->
+                recordGoogleSyncFailure(msg)
+                googleSyncBusy = false
+                onComplete?.invoke()
+            },
+        )
+    }
+
+    fun applyGoogleEventsAndScan(
+        fetched: List<GoogleEvent>,
+        calendarId: String,
+        now: Long,
+        wStart: Long,
+        wEnd: Long,
+    ): List<SecretarySignal> {
+        return withState { store ->
+            val previousEvents = store.state.events.map { e ->
+                CalendarEvent().also {
+                    it.id = e.id; it.title = e.title; it.startAt = e.startAt; it.endAt = e.endAt
+                    it.allDay = e.allDay; it.busy = e.busy; it.deleted = e.deleted
+                }
+            }
+            GoogleCalendarSync.apply(store.state, fetched, calendarId, now, wStart, wEnd)
+            store.device.googleConnected = true
+            store.device.lastGoogleSyncAt = now
+            store.device.lastGoogleSyncError = ""
+            store.saveState()
+            store.saveDevice()
+            SecretaryEngine.scan(store.state, now, previousEvents)
+        }
+    }
+
+    fun dispatchSecretaryNotifications(signals: List<SecretarySignal>, now: Long) {
+        val today = TimeUtil.dateKey(now)
+        for (sig in signals.filter { it.severity >= 2 }.take(3)) {
+            val key = "${sig.kind}:${sig.targetId.ifEmpty { sig.title }}"
+            if (shouldNotifySecretarySignal(key, today)) {
+                NotificationHelper.showProactiveAlert(this, sig.title, "${sig.detail} ${sig.suggestedAction}")
+            }
+        }
+    }
+
+    private fun recordGoogleSyncFailure(message: String) {
+        withState { store ->
+            store.device.lastGoogleSyncError = message
+            store.saveDevice()
+        }
+        nextAutoGoogleSyncAt = TimeUtil.now() + Math.min(3600, autoGoogleBackoffSeconds) * 1000L
+        autoGoogleBackoffSeconds = Math.min(3600, autoGoogleBackoffSeconds * 2)
+        reportSyncStatus("Google auto-sync deferred: $message")
     }
 
     fun snapshotState(): AegisState = synchronized(stateGate) {
