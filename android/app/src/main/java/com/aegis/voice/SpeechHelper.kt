@@ -1,0 +1,134 @@
+package com.aegis.voice
+
+import android.content.Context
+import android.media.AudioManager
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
+
+/**
+ * Extensible speech interfaces so alternative offline recognizers (e.g., Whisper/Vosk/Sherpa-ONNX),
+ * future opt-in wake-word engines, or more natural local voices can be plugged in without changing
+ * command parsing or task storage.
+ */
+interface SpeechRecognizerPort {
+    val isAvailable: Boolean
+    val isListening: Boolean
+    fun startSingleShot(onStatus: (String) -> Unit, onResult: (String) -> Unit, onError: (String) -> Unit)
+    fun stop()
+}
+
+interface WakeWordPort {
+    val isSupported: Boolean
+    val isEnabled: Boolean
+}
+
+/** Disabled by default; wake-word detection is not implemented in this build. */
+object DisabledWakeWord : WakeWordPort {
+    override val isSupported: Boolean = false
+    override val isEnabled: Boolean = false
+}
+
+interface SpeechSynthesizerPort {
+    fun availableVoices(): List<String>
+    fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)? = null)
+    fun stop()
+    fun shutdown()
+}
+
+/**
+ * On-device Android TextToSpeech wrapper. Network-only voices are strictly excluded.
+ * Respects configured voice, speaking rate (-10..+10), volume (0..100), communication style,
+ * quiet hours (unless user-initiated), and device silent/vibrate ringer modes.
+ */
+class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort {
+    @Volatile private var ready: Boolean = false
+    @Volatile private var localVoices: List<Voice> = emptyList()
+    private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { result ->
+        if (result == TextToSpeech.SUCCESS) {
+            ready = true
+            localVoices = try {
+                tts.voices.orEmpty()
+                    .filterNot { it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS) }
+                    .sortedBy { it.name }
+            } catch (exception: Exception) {
+                emptyList()
+            }
+        }
+    }
+
+    override fun availableVoices(): List<String> = localVoices.map { it.name }
+
+    fun canSpeak(device: DeviceSettings, userInitiated: Boolean): Boolean {
+        if (device.volume <= 0) return false
+        if (!userInitiated && AegisApp.isQuietHours(TimeUtil.now(), device)) return false
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        return audio.ringerMode == AudioManager.RINGER_MODE_NORMAL
+    }
+
+    override fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)?) {
+        if (message.isBlank() || !ready || !canSpeak(device, userInitiated)) {
+            onDone?.invoke()
+            return
+        }
+        val styled = applyStyle(message, device.communicationStyle)
+        if (styled.isBlank()) {
+            onDone?.invoke()
+            return
+        }
+        try {
+            val selected = localVoices.firstOrNull { it.name == device.voiceName }
+                ?: tts.defaultVoice?.takeUnless { it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS) }
+                ?: localVoices.firstOrNull()
+            if (selected == null) {
+                onDone?.invoke()
+                return
+            }
+            tts.voice = selected
+            tts.setSpeechRate(rateToMultiplier(device.speakingRate))
+            if (onDone != null) {
+                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onDone(utteranceId: String?) = onDone()
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) = onDone()
+                    override fun onError(utteranceId: String?, errorCode: Int) = onDone()
+                })
+            }
+            val params = Bundle().apply {
+                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, device.volume / 100f)
+            }
+            val code = tts.speak(styled, TextToSpeech.QUEUE_FLUSH, params, "aegis-${System.currentTimeMillis()}")
+            if (code == TextToSpeech.ERROR) onDone?.invoke()
+        } catch (exception: RuntimeException) {
+            onDone?.invoke()
+        }
+    }
+
+    override fun stop() {
+        if (!ready) return
+        try { tts.stop() } catch (exception: Exception) { }
+    }
+
+    override fun shutdown() {
+        ready = false
+        try { tts.stop() } catch (exception: Exception) { }
+        try { tts.shutdown() } catch (exception: Exception) { }
+    }
+
+    companion object {
+        fun rateToMultiplier(rate: Int): Float = (1.0f + rate.coerceIn(-10, 10) * 0.1f).coerceIn(0.5f, 2.0f)
+
+        fun applyStyle(message: String, style: String): String {
+            val text = message.trim()
+            if (text.isEmpty()) return text
+            return when {
+                style.equals("Calm", true) -> "One step at a time. $text"
+                style.equals("Strict", true) -> "Direct reminder: $text"
+                style.equals("Minimal", true) -> if (text.length > 120) text.take(117).trimEnd() + "..." else text
+                else -> text
+            }
+        }
+    }
+}

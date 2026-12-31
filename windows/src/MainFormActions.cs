@@ -1,0 +1,1586 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Speech.Recognition;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace Aegis.Windows
+{
+    /// <summary>Main window behaviour: commands, voice, briefings, reminders, sync, Google, backup and entity editing.</summary>
+    public sealed partial class MainForm
+    {
+        private const long DayMs = 86400000L;
+        private bool _pttActive;
+        private SpeechRecognitionEngine _recognizer;
+        private SyncServer _syncServer;
+        private string _syncPassphrase = "";
+        private bool _syncBusy;
+        private bool _googleBusy;
+        private bool _backupBusy;
+        private string _lastProactiveDate = "";
+        private string _lastProactiveSignature = "";
+        private long _lastDistractionAlertHour;
+
+        // ----------------------------------------------------------------------------------------
+        // Tray / window plumbing
+        // ----------------------------------------------------------------------------------------
+        private void BuildTray()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("Open Aegis", null, delegate { ShowWindow(); });
+            menu.Items.Add("Push to talk", null, delegate { ShowWindow(); StartPushToTalk(); });
+            menu.Items.Add("Morning briefing", null, delegate { ShowBriefing(BriefingKind.Morning); });
+            menu.Items.Add("Sync now", null, delegate { SyncNow(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Exit", null, delegate { _allowClose = true; Close(); });
+            _tray = new NotifyIcon();
+            _tray.Text = "Aegis — personal secretary";
+            _tray.Icon = SystemIcons.Application;
+            _tray.ContextMenuStrip = menu;
+            _tray.Visible = true;
+            _tray.DoubleClick += delegate { ShowWindow(); };
+        }
+
+        private void ShowWindow()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                try
+                {
+                    if (_tray != null)
+                        _tray.ShowBalloonTip(2500, "Aegis is still running", "Use the tray icon to reopen or exit. Push to talk still works with Ctrl+Shift+V.", ToolTipIcon.Info);
+                }
+                catch (Exception) { }
+                return;
+            }
+            try { StopRecognition(); }
+            catch (Exception) { }
+            if (_timer != null) _timer.Stop();
+            try { _speech.Stop(); _speech.Dispose(); }
+            catch (Exception) { }
+            if (_syncServer != null)
+            {
+                try { _syncServer.Stop(); _syncServer.Dispose(); }
+                catch (Exception) { }
+                _syncServer = null;
+            }
+            if (_tray != null)
+            {
+                _tray.Visible = false;
+                _tray.Dispose();
+            }
+        }
+
+        private void AppendTranscript(string speaker, string text, Color color)
+        {
+            if (IsDisposed || _transcript == null) return;
+            if (_transcript.TextLength > 60000) _transcript.Clear();
+            _transcript.SelectionStart = _transcript.TextLength;
+            _transcript.SelectionLength = 0;
+            _transcript.SelectionColor = color;
+            _transcript.AppendText(speaker + ": " + (text ?? "") + Environment.NewLine + Environment.NewLine);
+            _transcript.SelectionStart = _transcript.TextLength;
+            _transcript.ScrollToCaret();
+        }
+
+        private void SetStatus(string text)
+        {
+            if (IsDisposed || _statusLabel == null) return;
+            _statusLabel.Text = Truncate(text, 220);
+        }
+
+        private void PostStatus(string text)
+        {
+            try
+            {
+                if (IsHandleCreated && !IsDisposed)
+                    BeginInvoke(new Action(delegate { SetStatus(text); }));
+            }
+            catch (Exception) { }
+        }
+
+        private static string Truncate(string value, int max)
+        {
+            string clean = (value ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            return clean.Length <= max ? clean : clean.Substring(0, Math.Max(0, max - 3)) + "...";
+        }
+
+        private static AegisState SnapshotStateLocked(AegisState state)
+        {
+            AegisState copy = LocalStore.Deserialize<AegisState>(LocalStore.Serialize(state));
+            copy.Normalize();
+            return copy;
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Speech output and push-to-talk input
+        // ----------------------------------------------------------------------------------------
+        private void StopSpeech()
+        {
+            _speech.Stop();
+            SetStatus("Speech stopped.");
+        }
+
+        private static bool IsQuietHours(long now, DeviceSettings device)
+        {
+            int minute = TimeUtil.MinuteOfDay(now);
+            int start = device.QuietStartMinute;
+            int end = device.QuietEndMinute;
+            if (start == end) return false;
+            if (start < end) return minute >= start && minute < end;
+            return minute >= start || minute < end;
+        }
+
+        private void Speak(string text, bool userInitiated)
+        {
+            if (String.IsNullOrWhiteSpace(text)) return;
+            DeviceSettings device = _store.Device;
+            if (device == null) return;
+            if (!userInitiated && IsQuietHours(TimeUtil.Now(), device)) return;
+            int errorCode;
+            AudioOutputState audio = AudioOutput.GetState(out errorCode);
+            if (audio == AudioOutputState.Unknown)
+            {
+                SetStatus("Speech suppressed: Windows audio status could not be read (code " + errorCode + ").");
+                return;
+            }
+            if (audio != AudioOutputState.Active)
+            {
+                if (userInitiated) SetStatus("Speech suppressed: no active audio output device.");
+                return;
+            }
+            try { _speech.Speak(text, device); }
+            catch (Exception exception) { SetStatus("Speech output failed: " + exception.Message); }
+        }
+
+        public void StartPushToTalk()
+        {
+            if (_pttActive)
+            {
+                SetStatus("Already listening for one phrase...");
+                return;
+            }
+            try
+            {
+                IList<RecognizerInfo> recognizers = SpeechRecognitionEngine.InstalledRecognizers();
+                if (recognizers.Count == 0)
+                    throw new InvalidOperationException("No local Windows speech recognizer is installed. Install a Windows speech language pack or keep typing commands.");
+                SpeechRecognitionEngine recognizer = new SpeechRecognitionEngine(recognizers[0]);
+                _recognizer = recognizer;
+                _pttActive = true;
+                recognizer.LoadGrammar(new DictationGrammar());
+                recognizer.SetInputToDefaultAudioDevice();
+                recognizer.SpeechRecognized += Recognizer_SpeechRecognized;
+                recognizer.RecognizeCompleted += Recognizer_RecognizeCompleted;
+                SetStatus("Listening once — say a command. Microphone is on only for this single phrase.");
+                recognizer.RecognizeAsync(RecognizeMode.Single);
+            }
+            catch (Exception exception)
+            {
+                StopRecognition();
+                SetStatus("Voice recognition could not start: " + exception.Message);
+                MessageBox.Show(this, "Voice recognition could not start. Check Windows microphone privacy settings and installed speech recognizers." + Environment.NewLine + exception.Message, "Aegis", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void Recognizer_SpeechRecognized(object sender, SpeechRecognizedEventArgs args)
+        {
+            float confidence = args.Result != null ? args.Result.Confidence : 0f;
+            string heard = args.Result != null && confidence >= 0.45f ? args.Result.Text : "";
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    StopRecognition();
+                    if (String.IsNullOrWhiteSpace(heard))
+                    {
+                        SetStatus("No clear command heard (low confidence). Try again or type it.");
+                        AppendTranscript("Aegis", "I did not catch a clear command. Try Push to talk again or type it.", Color.Firebrick);
+                        return;
+                    }
+                    RunCommand(heard, true);
+                }));
+            }
+            catch (Exception) { }
+        }
+
+        private void Recognizer_RecognizeCompleted(object sender, RecognizeCompletedEventArgs args)
+        {
+            try
+            {
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        bool wasActive = _pttActive;
+                        StopRecognition();
+                        if (wasActive) SetStatus("Microphone off. Ready.");
+                    }));
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private void StopRecognition()
+        {
+            SpeechRecognitionEngine recognizer = _recognizer;
+            _recognizer = null;
+            _pttActive = false;
+            if (recognizer != null)
+            {
+                try { recognizer.RecognizeAsyncCancel(); }
+                catch (Exception) { }
+                try { recognizer.Dispose(); }
+                catch (Exception) { }
+            }
+            if (!IsDisposed) SetStatus("Microphone off.");
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Command execution and AI / Council
+        // ----------------------------------------------------------------------------------------
+        private void RunCommand(string raw, bool fromVoice)
+        {
+            string text = (raw ?? "").Trim();
+            if (text.Length == 0) return;
+            _input.Clear();
+            AppendTranscript(fromVoice ? "You (voice)" : "You", text, Color.DarkSlateGray);
+            string lower = text.ToLowerInvariant();
+            string source = fromVoice ? "voice" : "typed";
+            CommandOutcome outcome = null;
+            bool startAi = false;
+            bool startCouncil = false;
+            string question = null;
+            AegisState councilSnapshot = null;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                ParsedCommand parsed = CommandProcessor.Parse(text, now);
+                if (parsed.Intent == CommandIntent.Council && _store.Device.LlmEnabled && _store.Device.CouncilUseLlm && !String.IsNullOrWhiteSpace(parsed.Query))
+                {
+                    startCouncil = true;
+                    question = parsed.Query;
+                    councilSnapshot = SnapshotStateLocked(_store.State);
+                }
+                else if (parsed.Intent == CommandIntent.Unknown && _store.Device.LlmEnabled && AskAiQuestion(text, lower, out question))
+                {
+                    startAi = true;
+                }
+                else
+                {
+                    outcome = FinishOutcomeLocked(CommandProcessor.Execute(_store.State, parsed, now, source), now, source);
+                    _store.SaveState();
+                }
+            }
+            if (startCouncil) { StartCouncilWithLlm(question, councilSnapshot); return; }
+            if (startAi) { StartAiQuestion(question, fromVoice); return; }
+            if (outcome != null) PresentOutcome(outcome, fromVoice);
+            RefreshAll();
+        }
+
+        /// <summary>Detects explicit "ask ai ..." / "ask aegis ..." questions or a plain question when AI is enabled.</summary>
+        private static bool AskAiQuestion(string text, string lower, out string question)
+        {
+            question = null;
+            if (lower.StartsWith("ask ai ", StringComparison.Ordinal)) question = text.Substring(7).Trim();
+            else if (lower.StartsWith("ask aegis ", StringComparison.Ordinal)) question = text.Substring(10).Trim();
+            else if (text.EndsWith("?", StringComparison.Ordinal) && !lower.StartsWith("council", StringComparison.Ordinal)) question = text;
+            return !String.IsNullOrWhiteSpace(question);
+        }
+
+        private CommandOutcome FinishOutcomeLocked(CommandOutcome outcome, long now, string source)
+        {
+            int guard = 0;
+            while (outcome.NeedsChoice && guard++ < 10)
+            {
+                CandidateRef selected = ChoiceDialog.Pick(this, "Choose a match", outcome.Message, outcome.Candidates);
+                if (selected == null)
+                {
+                    outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, false, now, source);
+                    break;
+                }
+                outcome = CommandProcessor.Choose(_store.State, outcome.Pending, selected.EntityType, selected.Id, now, source);
+            }
+            if (outcome.NeedsConfirmation && outcome.Pending != null)
+            {
+                DialogResult answer = MessageBox.Show(this, outcome.Message, "Confirm with Aegis", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, answer == DialogResult.Yes, now, source);
+            }
+            return outcome;
+        }
+
+        private void PresentOutcome(CommandOutcome outcome, bool userInitiatedVoice)
+        {
+            if (outcome == null) return;
+            if (outcome.StopSpeech) _speech.Stop();
+            string message = outcome.Message ?? "";
+            AppendTranscript("Aegis", message, outcome.Success ? Color.Black : Color.Firebrick);
+            SetStatus(message);
+            if (outcome.Success && !outcome.StopSpeech)
+            {
+                if (outcome.Briefing != null) Speak(outcome.Briefing.Spoken, true);
+                else if (userInitiatedVoice) Speak(message, true);
+            }
+        }
+
+        private void ShowOutcomeNoVoice(CommandOutcome outcome)
+        {
+            if (outcome == null) return;
+            AppendTranscript("Aegis", outcome.Message ?? "", outcome.Success ? Color.Black : Color.Firebrick);
+            SetStatus(outcome.Message);
+        }
+
+        private LlmClient BuildLlmClientLocked()
+        {
+            return new LlmClient(_store.Device.LlmBaseUrl, _store.Device.LlmModel, _store.Secrets.LlmApiKey ?? "");
+        }
+
+        private void AskAiButton()
+        {
+            string text = (_input.Text ?? "").Trim();
+            if (text.Length == 0)
+            {
+                Ui.Info(this, "Type a question in the command box first, then press Ask AI.");
+                _input.Focus();
+                return;
+            }
+            bool enabled;
+            lock (_stateGate) { enabled = _store.Device.LlmEnabled; }
+            if (!enabled)
+            {
+                Ui.Info(this, "Optional AI assistance is off. Enable it in Settings > AI & Google (for example a local Ollama or LM Studio server). All local features work without it.");
+                return;
+            }
+            _input.Clear();
+            AppendTranscript("You", text, Color.DarkSlateGray);
+            StartAiQuestion(text, false);
+        }
+
+        private void StartAiQuestion(string question, bool speakReply)
+        {
+            LlmClient llm;
+            string modelName;
+            List<ConversationMessage> messages = new List<ConversationMessage>();
+            lock (_stateGate)
+            {
+                if (!_store.Device.LlmEnabled)
+                {
+                    AppendTranscript("Aegis", "Optional AI assistance is not enabled.", Color.Firebrick);
+                    return;
+                }
+                llm = BuildLlmClientLocked();
+                modelName = llm.ModelName;
+                long now = TimeUtil.Now();
+                messages.Add(new ConversationMessage("system", LlmClient.BuildSystemPrompt(_store.State, now)));
+                foreach (ConversationMessage turn in _conversation.Skip(Math.Max(0, _conversation.Count - 8)))
+                    messages.Add(new ConversationMessage(turn.Role, turn.Content));
+                messages.Add(new ConversationMessage("user", question));
+            }
+            SetStatus("Asking the optional AI (" + modelName + ")...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string reply = null;
+                string error = null;
+                try { reply = llm.Chat(messages, 400); }
+                catch (Exception exception) { error = exception.Message; }
+                try { BeginInvoke(new Action(delegate { OnAiReply(question, reply, error, speakReply); })); }
+                catch (Exception) { }
+            });
+        }
+
+        private void OnAiReply(string question, string reply, string error, bool speakReply)
+        {
+            if (IsDisposed) return;
+            if (error != null)
+            {
+                string message = "Optional AI unavailable: " + error + " All local features still work.";
+                SetStatus(message);
+                AppendTranscript("Aegis", message, Color.Firebrick);
+                if (speakReply) Speak("The optional AI is unavailable. All local features still work.", true);
+                RefreshAll();
+                return;
+            }
+            _conversation.Add(new ConversationMessage("user", question));
+            _conversation.Add(new ConversationMessage("assistant", reply));
+            while (_conversation.Count > 20) _conversation.RemoveAt(0);
+            AppendTranscript("Aegis (AI)", reply, Color.DarkGreen);
+            SetStatus("AI replied using the configured optional endpoint.");
+            if (speakReply) Speak(reply, true);
+            RefreshAll();
+        }
+
+        private void StartCouncilWithLlm(string question, AegisState snapshot)
+        {
+            LlmClient llm;
+            string modelName;
+            lock (_stateGate)
+            {
+                llm = BuildLlmClientLocked();
+                modelName = llm.ModelName;
+            }
+            SetStatus("Council is gathering the local voices and the optional AI advisor (" + modelName + ")...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                DecisionRecord record = null;
+                try { record = CouncilEngine.Decide(snapshot, question, TimeUtil.Now(), llm, true); }
+                catch (Exception exception) { error = exception.Message; }
+                try { BeginInvoke(new Action(delegate { OnCouncilFinished(record, error); })); }
+                catch (Exception) { }
+            });
+        }
+
+        private void OnCouncilFinished(DecisionRecord record, string error)
+        {
+            if (IsDisposed) return;
+            if (error != null || record == null)
+            {
+                string message = "Council failed: " + (error ?? "unknown error") + ".";
+                AppendTranscript("Aegis", message, Color.Firebrick);
+                SetStatus(message);
+                RefreshAll();
+                return;
+            }
+            lock (_stateGate)
+            {
+                if (!_store.State.Decisions.Any(d => d.Id == record.Id)) _store.State.Decisions.Add(record);
+                _store.SaveState();
+            }
+            string text = CouncilEngine.FormatDecision(record);
+            AppendTranscript("Aegis", text, Color.Black);
+            SetStatus("Council decision saved. Verdict: " + record.Verdict);
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Briefings and reminders
+        // ----------------------------------------------------------------------------------------
+        private void ShowBriefing(BriefingKind kind)
+        {
+            Briefing briefing;
+            lock (_stateGate) { briefing = BriefingEngine.Generate(_store.State, TimeUtil.Now(), kind); }
+            AppendTranscript("Aegis — " + briefing.Title, briefing.Text, Color.Black);
+            SetStatus(briefing.Title + " ready.");
+            Speak(briefing.Spoken, true);
+        }
+
+        private void Timer_Tick(object sender, EventArgs e)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            string trayTitle = null;
+            string trayText = null;
+            string speakText = null;
+            string proactiveText = null;
+            Briefing scheduledBriefing = null;
+            bool dirtyState = false;
+            bool dirtyDevice = false;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                if (_store.Device.ActivityEnabled)
+                {
+                    if (_sampler.Sample(_store.State, _store.Device, now))
+                    {
+                        dirtyState = true;
+                        dirtyDevice = true;
+                    }
+                    int alertThreshold = _store.State.Settings.DistractionAlertMinutes;
+                    long hourStart = now - (now % 3600000L);
+                    if (alertThreshold > 0 && _lastDistractionAlertHour != hourStart)
+                    {
+                        List<ActivityRecord> hourDistractions = _store.State.Activities
+                            .Where(a => !a.Deleted && a.DeviceId == _store.Device.DeviceId && a.StartedAt == hourStart
+                                && String.Equals(a.Category, "distraction", StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        int distracted = hourDistractions.Sum(a => Math.Max(0, a.Minutes));
+                        if (distracted >= alertThreshold)
+                        {
+                            _lastDistractionAlertHour = hourStart;
+                            ActivityRecord topApp = hourDistractions.OrderByDescending(a => a.Minutes).FirstOrDefault();
+                            string msg = topApp != null
+                                ? "Heads-up: about " + distracted + " min in distraction-classified apps this hour (mostly " + topApp.AppName + "). Consider returning to your priority."
+                                : "Heads-up: about " + distracted + " min in distraction-classified apps this hour. Consider taking a reset.";
+                            proactiveText = msg;
+                            if (trayText == null) { trayTitle = "Aegis distraction check"; trayText = msg; }
+                            if (speakText == null) speakText = msg;
+                        }
+                    }
+                }
+
+                int lead = Math.Max(0, _store.State.Settings.ReminderLeadMinutes);
+                List<TaskItem> dueReminders = _store.State.Tasks
+                    .Where(t => t.IsOpen && t.DueAt > 0 && t.ReminderSentAt == 0 && t.DueAt - lead * 60000L <= now)
+                    .OrderBy(t => t.DueAt)
+                    .ToList();
+                foreach (TaskItem task in dueReminders)
+                {
+                    task.ReminderSentAt = now;
+                    task.UpdatedAt = now;
+                    dirtyState = true;
+                    string msg = "Reminder: '" + task.Title + "' is due " + TimeUtil.FormatDateTime(task.DueAt) + ".";
+                    if (trayText == null) { trayTitle = "Aegis reminder"; trayText = msg; }
+                    if (speakText == null && _store.Device.SpeakReminders) speakText = msg;
+                }
+
+                if (!IsQuietHours(now, _store.Device))
+                {
+                    BriefingKind? dueKind = BriefingEngine.DueScheduledBriefing(_store.State, _store.Device, now);
+                    if (dueKind.HasValue)
+                    {
+                        scheduledBriefing = BriefingEngine.Generate(_store.State, now, dueKind.Value);
+                        BriefingEngine.MarkDelivered(_store.Device, dueKind.Value, now);
+                        dirtyDevice = true;
+                        if (trayText == null)
+                        {
+                            trayTitle = "Aegis " + scheduledBriefing.Title;
+                            trayText = scheduledBriefing.Title + " is ready. Open Aegis to read it.";
+                        }
+                        if (speakText == null) speakText = scheduledBriefing.Spoken;
+                    }
+                }
+
+                if (_store.State.Settings.ProactiveReminders)
+                {
+                    string today = TimeUtil.DateKey(now);
+                    if (_lastProactiveDate != today)
+                    {
+                        List<RiskWarning> risks = RiskEngine.DetectAll(_store.State, now, 7);
+                        if (risks.Count > 0)
+                        {
+                            RiskWarning top = risks.OrderByDescending(r => r.Severity).First();
+                            _lastProactiveDate = today;
+                            _lastProactiveSignature = top.Kind + ":" + top.TargetId;
+                            string msg = "Heads-up: " + top.Detail;
+                            proactiveText = msg;
+                            if (trayText == null) { trayTitle = "Aegis heads-up"; trayText = msg; }
+                            if (speakText == null) speakText = msg;
+                        }
+                    }
+                }
+
+                if (dirtyState) _store.SaveState();
+                if (dirtyDevice) _store.SaveDevice();
+            }
+
+            if (scheduledBriefing != null)
+            {
+                AppendTranscript("Aegis — " + scheduledBriefing.Title + " (scheduled)", scheduledBriefing.Text, Color.Black);
+                SetStatus(scheduledBriefing.Title + " delivered (scheduled).");
+            }
+            if (proactiveText != null) AppendTranscript("Aegis — heads-up", proactiveText, Color.DarkOrange);
+            if (trayText != null && _tray != null)
+            {
+                try { _tray.ShowBalloonTip(8000, trayTitle, Truncate(trayText, 240), ToolTipIcon.Info); }
+                catch (Exception) { }
+            }
+            if (speakText != null) Speak(speakText, false);
+            if (dirtyState || dirtyDevice || scheduledBriefing != null || proactiveText != null) RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Settings, sync server, sync client
+        // ----------------------------------------------------------------------------------------
+        private void OpenSettings()
+        {
+            using (SettingsForm form = new SettingsForm(_store, _stateGate))
+            {
+                if (form.ShowDialog(this) != DialogResult.OK) return;
+            }
+            UpdateSyncServer();
+            _sampler.ResetCredit();
+            LoadActivityControlsLocked();
+            SetStatus("Settings saved.");
+            RefreshAll();
+        }
+
+        private void UpdateSyncServer()
+        {
+            string pass;
+            bool want;
+            int port;
+            lock (_stateGate)
+            {
+                pass = _store.Secrets.SyncPassphrase ?? "";
+                want = _store.Device.SyncServerEnabled && pass.Length > 0;
+                port = _store.Device.SyncPort;
+            }
+            bool runningOk = _syncServer != null && _syncServer.Running && _syncServer.Port == port && _syncPassphrase == pass;
+            if (want && runningOk) return;
+            if (_syncServer != null)
+            {
+                try { _syncServer.Stop(); _syncServer.Dispose(); }
+                catch (Exception) { }
+                _syncServer = null;
+            }
+            _syncPassphrase = pass;
+            if (!want)
+            {
+                bool enabledNoPass = false;
+                lock (_stateGate) { enabledNoPass = _store.Device.SyncServerEnabled && pass.Length == 0; }
+                if (enabledNoPass) SetStatus("Sync server is enabled but has no passphrase. Set a sync passphrase in Settings > Sync.");
+                return;
+            }
+            SyncServer server = new SyncServer(_store.Device.DeviceName, ProcessSyncEnvelope);
+            server.Activity += delegate(string message)
+            {
+                try { _store.Log(message); }
+                catch (Exception) { }
+                PostStatus(message);
+            };
+            if (server.Start(port))
+            {
+                _syncServer = server;
+                SetStatus("Sync server listening on port " + port + " (encrypted with your passphrase).");
+            }
+            else
+            {
+                string error = server.LastError;
+                try { server.Dispose(); }
+                catch (Exception) { }
+                SetStatus("Sync server could not start on port " + port + ": " + error);
+            }
+        }
+
+        /// <summary>Called by the background sync server. Decrypt/encrypt happen outside the state lock; merge/save inside it.</summary>
+        private string ProcessSyncEnvelope(string body)
+        {
+            string pass;
+            lock (_stateGate) { pass = _store.Secrets.SyncPassphrase ?? ""; }
+            if (pass.Length == 0) throw new SyncAuthException("Sync is not configured on the host.");
+            string response = SyncProtocol.ProcessEnvelope(_store, body, pass, _stateGate);
+            try
+            {
+                if (IsHandleCreated && !IsDisposed)
+                    BeginInvoke(new Action(delegate { RefreshAll(); }));
+            }
+            catch (Exception) { }
+            return response;
+        }
+
+        private void SyncNow()
+        {
+            if (_syncBusy)
+            {
+                Ui.Info(this, "A sync is already running. Please wait for it to finish.");
+                return;
+            }
+            string url;
+            string pass;
+            AegisState snapshot;
+            lock (_stateGate)
+            {
+                url = (_store.Device.SyncPeerUrl ?? "").Trim();
+                pass = _store.Secrets.SyncPassphrase ?? "";
+                snapshot = null;
+            }
+            if (url.Length == 0)
+            {
+                Ui.Info(this, "Enter the peer sync URL in Settings > Sync first, for example http://192.168.1.10:8765 (the Android device or the other PC).");
+                return;
+            }
+            if (pass.Length == 0)
+            {
+                Ui.Info(this, "Set the sync passphrase in Settings > Sync first. Both devices must use the same passphrase.");
+                return;
+            }
+            lock (_stateGate) { snapshot = SnapshotStateLocked(_store.State); }
+            _syncBusy = true;
+            SetStatus("Syncing with " + url + " ... encrypting and authenticating (PBKDF2, may take several seconds).");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                AegisState merged = null;
+                string error = null;
+                try { merged = SyncClient.SyncWithPeer(url, snapshot, pass, 120000); }
+                catch (Exception exception) { error = exception.Message; }
+                try { BeginInvoke(new Action(delegate { OnSyncFinished(url, merged, error); })); }
+                catch (Exception) { }
+            });
+        }
+
+        private void OnSyncFinished(string url, AegisState merged, string error)
+        {
+            if (IsDisposed) return;
+            _syncBusy = false;
+            if (error != null || merged == null)
+            {
+                string failure = "Sync failed: " + (error ?? "unknown error");
+                SetStatus(failure);
+                AppendTranscript("Aegis", failure, Color.Firebrick);
+                RefreshAll();
+                return;
+            }
+            int changes;
+            lock (_stateGate)
+            {
+                changes = StateMerger.Merge(_store.State, merged);
+                _store.Device.LastSyncAt = TimeUtil.Now();
+                _store.SaveState();
+                _store.SaveDevice();
+            }
+            string message = "Sync with " + url + " finished (" + changes + " change" + (changes == 1 ? "" : "s") + " applied).";
+            SetStatus(message);
+            AppendTranscript("Aegis", message, Color.DarkSlateBlue);
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Google Calendar (read-only OAuth + import)
+        // ----------------------------------------------------------------------------------------
+        private void ConnectGoogle()
+        {
+            if (_googleBusy)
+            {
+                Ui.Info(this, "A Google Calendar operation is already running. Please wait.");
+                return;
+            }
+            string clientId;
+            string clientSecret;
+            string calendarId;
+            lock (_stateGate)
+            {
+                clientId = (_store.Device.GoogleClientId ?? "").Trim();
+                clientSecret = _store.Secrets.GoogleClientSecret ?? "";
+                calendarId = String.IsNullOrWhiteSpace(_store.Device.GoogleCalendarId) ? "primary" : _store.Device.GoogleCalendarId.Trim();
+            }
+            if (clientId.Length == 0 || clientSecret.Length == 0)
+            {
+                Ui.Info(this, "Google Calendar is not configured yet.\n\nOpen Settings > AI & Google and enter your OAuth client ID and client secret (an OAuth client of type 'Desktop app' from Google Cloud Console, with the Google Calendar API enabled). Only read-only calendar access is requested. See docs/GOOGLE_CALENDAR.md.");
+                return;
+            }
+            if (MessageBox.Show(this, "Aegis will open your default browser to ask for read-only access to your Google Calendar. The sign-in redirect is received only on 127.0.0.1 on this PC. Continue?", "Connect Google Calendar", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+            _googleBusy = true;
+            SetStatus("Waiting for Google sign-in in your browser...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<GoogleEvent> fetched = null;
+                long windowStart = 0;
+                long windowEnd = 0;
+                string error = null;
+                try
+                {
+                    using (LoopbackOAuthListener listener = new LoopbackOAuthListener())
+                    {
+                        string expectedState = Guid.NewGuid().ToString("N");
+                        string authUrl = GoogleCalendarClient.BuildAuthUrl(clientId, listener.RedirectUri, expectedState);
+                        try { Process.Start(authUrl); }
+                        catch (Exception exception) { throw new GoogleCalendarException("Could not open the default browser: " + exception.Message); }
+                        GoogleOAuthResult oauth = listener.WaitForCode(180000);
+                        if (!String.IsNullOrEmpty(oauth.Error)) throw new GoogleCalendarException("Google sign-in was refused (" + oauth.Error + ").");
+                        if (oauth.State != expectedState) throw new GoogleCalendarException("The sign-in response did not match this request. Please try again.");
+                        long now = TimeUtil.Now();
+                        GoogleTokenResult token = GoogleCalendarClient.ExchangeCode(clientId, clientSecret, oauth.Code, listener.RedirectUri, now);
+                        lock (_stateGate)
+                        {
+                            _store.Secrets.GoogleAccessToken = token.AccessToken;
+                            if (!String.IsNullOrEmpty(token.RefreshToken)) _store.Secrets.GoogleRefreshToken = token.RefreshToken;
+                            _store.Secrets.GoogleTokenExpiresAt = token.ExpiresAt;
+                            _store.SaveSecrets();
+                        }
+                        windowStart = now - 7L * DayMs;
+                        windowEnd = now + 30L * DayMs;
+                        fetched = GoogleCalendarClient.FetchEvents(token.AccessToken, calendarId, windowStart, windowEnd);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    error = exception.Message;
+                }
+                try { BeginInvoke(new Action(delegate { OnGoogleFinished(fetched, windowStart, windowEnd, error, "Connected to Google Calendar."); })); }
+                catch (Exception) { }
+            });
+        }
+
+        private void SyncGoogle()
+        {
+            if (_googleBusy)
+            {
+                Ui.Info(this, "A Google Calendar operation is already running. Please wait.");
+                return;
+            }
+            string clientId;
+            string clientSecret;
+            string calendarId;
+            string accessToken;
+            string refreshToken;
+            bool needsRefresh;
+            lock (_stateGate)
+            {
+                if (!_store.Device.GoogleConnected)
+                {
+                    Ui.Info(this, "Google Calendar is not connected. Press Connect Google first after entering your OAuth client ID and secret in Settings > AI & Google.");
+                    return;
+                }
+                clientId = (_store.Device.GoogleClientId ?? "").Trim();
+                clientSecret = _store.Secrets.GoogleClientSecret ?? "";
+                calendarId = String.IsNullOrWhiteSpace(_store.Device.GoogleCalendarId) ? "primary" : _store.Device.GoogleCalendarId.Trim();
+                accessToken = _store.Secrets.GoogleAccessToken ?? "";
+                refreshToken = _store.Secrets.GoogleRefreshToken ?? "";
+                needsRefresh = GoogleCalendarClient.NeedsRefresh(_store.Secrets, TimeUtil.Now());
+            }
+            if (refreshToken.Length == 0)
+            {
+                Ui.Info(this, "Google is marked connected but no refresh token is stored. Press Disconnect Google and then Connect Google again.");
+                return;
+            }
+            _googleBusy = true;
+            SetStatus("Syncing Google Calendar...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<GoogleEvent> fetched = null;
+                long windowStart = 0;
+                long windowEnd = 0;
+                string error = null;
+                try
+                {
+                    long now = TimeUtil.Now();
+                    string token = accessToken;
+                    if (needsRefresh || token.Length == 0)
+                    {
+                        GoogleTokenResult refreshed = GoogleCalendarClient.RefreshAccessToken(clientId, clientSecret, refreshToken, now);
+                        token = refreshed.AccessToken;
+                        lock (_stateGate)
+                        {
+                            _store.Secrets.GoogleAccessToken = refreshed.AccessToken;
+                            if (!String.IsNullOrEmpty(refreshed.RefreshToken)) _store.Secrets.GoogleRefreshToken = refreshed.RefreshToken;
+                            _store.Secrets.GoogleTokenExpiresAt = refreshed.ExpiresAt;
+                            _store.SaveSecrets();
+                        }
+                    }
+                    windowStart = now - 7L * DayMs;
+                    windowEnd = now + 30L * DayMs;
+                    fetched = GoogleCalendarClient.FetchEvents(token, calendarId, windowStart, windowEnd);
+                }
+                catch (Exception exception)
+                {
+                    error = exception.Message;
+                }
+                try { BeginInvoke(new Action(delegate { OnGoogleFinished(fetched, windowStart, windowEnd, error, "Google Calendar synced."); })); }
+                catch (Exception) { }
+            });
+        }
+
+        private void OnGoogleFinished(List<GoogleEvent> fetched, long windowStart, long windowEnd, string error, string successPrefix)
+        {
+            if (IsDisposed) return;
+            _googleBusy = false;
+            if (error != null || fetched == null)
+            {
+                string failure = "Google Calendar: " + (error ?? "no data returned");
+                SetStatus(failure);
+                AppendTranscript("Aegis", failure, Color.Firebrick);
+                RefreshAll();
+                return;
+            }
+            int changed;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                changed = GoogleCalendarSync.Apply(_store.State, fetched, _store.Device.GoogleCalendarId, now, windowStart, windowEnd);
+                _store.Device.GoogleConnected = true;
+                _store.Device.LastGoogleSyncAt = now;
+                _store.SaveState();
+                _store.SaveDevice();
+            }
+            string message = successPrefix + " " + fetched.Count + " event(s) in the window (past 7 days + next 30 days), " + changed + " change(s) applied. All-day Google events are imported as non-busy reminders.";
+            SetStatus(message);
+            AppendTranscript("Aegis", message, Color.DarkSlateBlue);
+            RefreshAll();
+        }
+
+        private void DisconnectGoogle()
+        {
+            if (MessageBox.Show(this, "Disconnect Google Calendar? Imported Google events on this PC are kept but will no longer update. You can reconnect later.", "Disconnect Google", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                _store.Device.GoogleConnected = false;
+                _store.Secrets.GoogleAccessToken = "";
+                _store.Secrets.GoogleRefreshToken = "";
+                _store.Secrets.GoogleTokenExpiresAt = 0;
+                _store.SaveDevice();
+                _store.SaveSecrets();
+            }
+            SetStatus("Google Calendar disconnected.");
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Backup / restore and roadmap import
+        // ----------------------------------------------------------------------------------------
+        private void BackupRestore()
+        {
+            if (_backupBusy)
+            {
+                Ui.Info(this, "A backup or restore is already in progress.");
+                return;
+            }
+            DialogResult choice = MessageBox.Show(this, "Backup / restore\n\nYes = export an encrypted backup file\nNo = import (restore) a backup file\nCancel = go back", "Backup / restore", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (choice == DialogResult.Cancel) return;
+            if (choice == DialogResult.Yes) ExportBackup();
+            else ImportBackup();
+        }
+
+        private void ExportBackup()
+        {
+            string pass;
+            if (!BackupDialog.Ask(this, true, out pass)) return;
+            string path;
+            using (SaveFileDialog dialog = new SaveFileDialog())
+            {
+                dialog.Title = "Save encrypted Aegis backup";
+                dialog.Filter = "Aegis backup (*.aegisbackup)|*.aegisbackup|All files (*.*)|*.*";
+                dialog.FileName = "aegis-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ".aegisbackup";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                path = dialog.FileName;
+            }
+            string payloadJson;
+            lock (_stateGate)
+            {
+                BackupPayload payload = new BackupPayload();
+                payload.State = _store.State;
+                payload.Device = _store.Device;
+                payloadJson = LocalStore.Serialize(payload);
+            }
+            _backupBusy = true;
+            SetStatus("Encrypting backup (PBKDF2-HMAC-SHA1, 120000 iterations). This can take several seconds...");
+            string capturedPath = path;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                try
+                {
+                    string envelope = SyncCodec.Encrypt(payloadJson, pass);
+                    File.WriteAllText(capturedPath, envelope, new UTF8Encoding(false));
+                }
+                catch (Exception exception) { error = exception.Message; }
+                try { BeginInvoke(new Action(delegate { OnBackupExported(capturedPath, error); })); }
+                catch (Exception) { }
+            });
+        }
+
+        private void OnBackupExported(string path, string error)
+        {
+            if (IsDisposed) return;
+            _backupBusy = false;
+            if (error != null)
+            {
+                string failure = "Backup failed: " + error;
+                SetStatus(failure);
+                AppendTranscript("Aegis", failure, Color.Firebrick);
+                return;
+            }
+            string message = "Encrypted backup saved to " + path + ". Keep the passphrase safe: it cannot be recovered. API keys and tokens are never exported.";
+            SetStatus(message);
+            AppendTranscript("Aegis", message, Color.DarkSlateBlue);
+        }
+
+        private void ImportBackup()
+        {
+            string pass;
+            if (!BackupDialog.Ask(this, false, out pass)) return;
+            string path;
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Open encrypted Aegis backup";
+                dialog.Filter = "Aegis backup (*.aegisbackup)|*.aegisbackup|All files (*.*)|*.*";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                path = dialog.FileName;
+            }
+            string envelope;
+            try { envelope = File.ReadAllText(path, Encoding.UTF8); }
+            catch (Exception exception)
+            {
+                Ui.Info(this, "Could not read the backup file: " + exception.Message);
+                return;
+            }
+            if (MessageBox.Show(this, "Importing replaces the shared data and most settings on this PC with the backup contents. The current files are kept as state.json.bak / local.json.bak. Continue?", "Import backup", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            _backupBusy = true;
+            SetStatus("Decrypting and verifying backup (PBKDF2-HMAC-SHA1, 120000 iterations)...");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                BackupPayload payload = null;
+                string error = null;
+                try
+                {
+                    string plain = SyncCodec.Decrypt(envelope, pass);
+                    payload = LocalStore.Deserialize<BackupPayload>(plain);
+                    if (payload == null || payload.State == null) throw new InvalidOperationException("The file did not contain Aegis state.");
+                }
+                catch (SyncAuthException) { error = "Wrong passphrase, or the backup file was altered or corrupted."; }
+                catch (Exception exception) { error = exception.Message; }
+                try { BeginInvoke(new Action(delegate { OnBackupImported(payload, error); })); }
+                catch (Exception) { }
+            });
+        }
+
+        private void OnBackupImported(BackupPayload payload, string error)
+        {
+            if (IsDisposed) return;
+            _backupBusy = false;
+            if (error != null || payload == null)
+            {
+                string failure = "Backup import failed: " + (error ?? "no data");
+                SetStatus(failure);
+                AppendTranscript("Aegis", failure, Color.Firebrick);
+                return;
+            }
+            try
+            {
+                lock (_stateGate) { _store.ApplyBackupPayload(payload); }
+            }
+            catch (Exception exception)
+            {
+                string failure = "Backup import failed: " + exception.Message;
+                SetStatus(failure);
+                AppendTranscript("Aegis", failure, Color.Firebrick);
+                return;
+            }
+            UpdateSyncServer();
+            _sampler.ResetCredit();
+            LoadActivityControlsLocked();
+            string message = "Backup imported. Data and settings restored; Google is disconnected and must be reconnected from the Calendar tab if needed.";
+            SetStatus(message);
+            AppendTranscript("Aegis", message, Color.DarkSlateBlue);
+            RefreshAll();
+        }
+
+        private void ImportRoadmap()
+        {
+            string path;
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Import a roadmap, checklist or notes file";
+                dialog.Filter = "Text or Markdown (*.md;*.txt;*.markdown)|*.md;*.txt;*.markdown|All files (*.*)|*.*";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                path = dialog.FileName;
+            }
+            string text;
+            try { text = File.ReadAllText(path, Encoding.UTF8); }
+            catch (Exception exception)
+            {
+                Ui.Info(this, "Could not read the file: " + exception.Message);
+                return;
+            }
+            long now = TimeUtil.Now();
+            ImportResult parsed = ImportParser.Parse(text, now);
+            if (parsed.Tasks.Count == 0)
+            {
+                Ui.Info(this, "No tasks were found. Use Markdown checklists (- [ ] task), bullet or numbered lists, or roadmap headings (Week 1, Phase 2) with hints such as (45 min), due 2027-01-10, by Friday, (high priority).");
+                return;
+            }
+            StringBuilder preview = new StringBuilder();
+            preview.AppendLine("Project: " + parsed.ProjectTitle);
+            preview.AppendLine("Tasks found: " + parsed.Tasks.Count + " (" + parsed.Tasks.Count(t => t.Completed) + " already completed)");
+            foreach (ImportedTask task in parsed.Tasks.Take(12))
+            {
+                preview.AppendLine("  - " + task.Title
+                    + (task.EstimateMinutes > 0 ? " [" + task.EstimateMinutes + " min]" : "")
+                    + (task.DueAt > 0 ? " due " + TimeUtil.FormatDate(task.DueAt) : "")
+                    + (task.Importance != 3 ? " importance " + task.Importance : ""));
+            }
+            if (parsed.Tasks.Count > 12) preview.AppendLine("  ... and " + (parsed.Tasks.Count - 12) + " more");
+            if (parsed.Warnings.Count > 0) preview.AppendLine("Warnings: " + parsed.Warnings.Count);
+            preview.AppendLine();
+            preview.AppendLine("Import these into project '" + parsed.ProjectTitle + "'? Duplicate titles already in that project are skipped.");
+            if (MessageBox.Show(this, preview.ToString(), "Import roadmap", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            ImportApplicationResult applied;
+            lock (_stateGate)
+            {
+                applied = ImportParser.Apply(_store.State, parsed, now, "import");
+                _store.SaveState();
+            }
+            string message = "Imported into '" + applied.ProjectTitle + "': " + applied.TasksAdded + " task(s) added, " + applied.SkippedDuplicates + " duplicate(s) skipped" + (applied.CreatedProject ? ", project created" : "") + ".";
+            SetStatus(message);
+            AppendTranscript("Aegis", message, Color.DarkSlateBlue);
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Tasks tab handlers
+        // ----------------------------------------------------------------------------------------
+        private void AddTask()
+        {
+            TaskItem task = new TaskItem();
+            AegisState snapshot;
+            lock (_stateGate) { snapshot = SnapshotStateLocked(_store.State); }
+            if (!TaskEditDialog.Edit(this, snapshot, task, true)) return;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                if (task.CreatedAt == 0) task.CreatedAt = now;
+                task.UpdatedAt = now;
+                task.Source = "manual";
+                _store.State.Tasks.Add(task);
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Added task '" + task.Title + "'" + (task.DueAt > 0 ? ", due " + TimeUtil.FormatDateTime(task.DueAt) : "") + ".", Color.Black);
+            SetStatus("Task added.");
+            RefreshAll();
+        }
+
+        private void EditTask()
+        {
+            TaskItem selected = SelectedTag<TaskItem>(_taskList);
+            if (selected == null)
+            {
+                Ui.Info(this, "Select a task first.");
+                return;
+            }
+            AegisState snapshot;
+            lock (_stateGate) { snapshot = SnapshotStateLocked(_store.State); }
+            if (!TaskEditDialog.Edit(this, snapshot, selected, false)) return;
+            lock (_stateGate)
+            {
+                int index = _store.State.Tasks.FindIndex(t => t.Id == selected.Id);
+                if (index >= 0 && !Object.ReferenceEquals(_store.State.Tasks[index], selected))
+                    _store.State.Tasks[index] = selected;
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Updated task '" + selected.Title + "'.", Color.Black);
+            SetStatus("Task updated.");
+            RefreshAll();
+        }
+
+        private void ToggleTaskDone()
+        {
+            TaskItem selected = SelectedTag<TaskItem>(_taskList);
+            if (selected == null)
+            {
+                Ui.Info(this, "Select a task first.");
+                return;
+            }
+            CommandOutcome outcome = null;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                TaskItem task = _store.State.Tasks.FirstOrDefault(t => t.Id == selected.Id);
+                if (task != null && task.IsOpen)
+                {
+                    ParsedCommand pending = new ParsedCommand();
+                    pending.Intent = CommandIntent.CompleteTask;
+                    pending.TargetId = task.Id;
+                    pending.TargetType = "task";
+                    pending.TargetTitle = task.Title;
+                    outcome = CommandProcessor.Confirm(_store.State, pending, true, now, "ui");
+                    _store.SaveState();
+                }
+                else if (task != null)
+                {
+                    task.Status = "open";
+                    task.CompletedAt = 0;
+                    task.ReminderSentAt = 0;
+                    task.UpdatedAt = now;
+                    _store.SaveState();
+                    outcome = CommandProcessor.Success("Reopened '" + task.Title + "'.");
+                }
+            }
+            ShowOutcomeNoVoice(outcome);
+            RefreshAll();
+        }
+
+        private void DeleteTask()
+        {
+            TaskItem selected = SelectedTag<TaskItem>(_taskList);
+            if (selected == null)
+            {
+                Ui.Info(this, "Select a task first.");
+                return;
+            }
+            if (MessageBox.Show(this, "Delete task '" + selected.Title + "'? This deletion syncs to your other devices.", "Delete task", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                TaskItem task = _store.State.Tasks.FirstOrDefault(t => t.Id == selected.Id);
+                if (task != null)
+                {
+                    task.Deleted = true;
+                    task.UpdatedAt = TimeUtil.Now();
+                    _store.SaveState();
+                }
+            }
+            AppendTranscript("Aegis", "Deleted task '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void LogTaskWork()
+        {
+            TaskItem selected = SelectedTag<TaskItem>(_taskList);
+            if (selected == null)
+            {
+                Ui.Info(this, "Select a task first, then choose how many minutes to log.");
+                return;
+            }
+            int minutes = (int)_logMinutes.Value;
+            CommandOutcome outcome;
+            lock (_stateGate)
+            {
+                outcome = CommandProcessor.LogManualProgress(_store.State, "task", selected.Id, minutes, "", TimeUtil.Now(), "ui");
+                _store.SaveState();
+            }
+            ShowOutcomeNoVoice(outcome);
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Projects & Goals handlers
+        // ----------------------------------------------------------------------------------------
+        private void AddProject()
+        {
+            ProjectItem project = new ProjectItem();
+            AegisState snapshot;
+            lock (_stateGate) { snapshot = SnapshotStateLocked(_store.State); }
+            if (!ProjectEditDialog.Edit(this, snapshot, project, true)) return;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                if (project.CreatedAt == 0) project.CreatedAt = now;
+                project.UpdatedAt = now;
+                _store.State.Projects.Add(project);
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Added project '" + project.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void EditProject()
+        {
+            ProjectItem selected = SelectedTag<ProjectItem>(_projectList);
+            if (selected == null) { Ui.Info(this, "Select a project first."); return; }
+            AegisState snapshot;
+            lock (_stateGate) { snapshot = SnapshotStateLocked(_store.State); }
+            if (!ProjectEditDialog.Edit(this, snapshot, selected, false)) return;
+            lock (_stateGate)
+            {
+                int index = _store.State.Projects.FindIndex(p => p.Id == selected.Id);
+                if (index >= 0 && !Object.ReferenceEquals(_store.State.Projects[index], selected))
+                    _store.State.Projects[index] = selected;
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Updated project '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void CompleteProject()
+        {
+            ProjectItem selected = SelectedTag<ProjectItem>(_projectList);
+            if (selected == null) { Ui.Info(this, "Select a project first."); return; }
+            if (MessageBox.Show(this, "Mark project '" + selected.Title + "' complete? Open tasks inside it are left unchanged.", "Complete project", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                ProjectItem project = _store.State.Projects.FirstOrDefault(p => p.Id == selected.Id);
+                if (project != null)
+                {
+                    project.Status = "completed";
+                    project.UpdatedAt = TimeUtil.Now();
+                    _store.SaveState();
+                }
+            }
+            AppendTranscript("Aegis", "Completed project '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void DeleteProject()
+        {
+            ProjectItem selected = SelectedTag<ProjectItem>(_projectList);
+            if (selected == null) { Ui.Info(this, "Select a project first."); return; }
+            if (MessageBox.Show(this, "Delete project '" + selected.Title + "'? Tasks inside it are kept but lose their project link on this device after sync.", "Delete project", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                ProjectItem project = _store.State.Projects.FirstOrDefault(p => p.Id == selected.Id);
+                if (project != null) { project.Deleted = true; project.UpdatedAt = now; }
+                foreach (TaskItem task in _store.State.Tasks.Where(t => t.ProjectId == selected.Id))
+                {
+                    task.ProjectId = "";
+                    task.UpdatedAt = now;
+                }
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Deleted project '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void LogProjectWork()
+        {
+            ProjectItem selected = SelectedTag<ProjectItem>(_projectList);
+            if (selected == null) { Ui.Info(this, "Select a project first."); return; }
+            CommandOutcome outcome;
+            lock (_stateGate)
+            {
+                outcome = CommandProcessor.LogManualProgress(_store.State, "project", selected.Id, 30, "", TimeUtil.Now(), "ui");
+                _store.SaveState();
+            }
+            ShowOutcomeNoVoice(outcome);
+            RefreshAll();
+        }
+
+        private void AddGoal()
+        {
+            GoalItem goal = new GoalItem();
+            if (!GoalEditDialog.Edit(this, goal, true)) return;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                if (goal.CreatedAt == 0) goal.CreatedAt = now;
+                goal.UpdatedAt = now;
+                _store.State.Goals.Add(goal);
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Added goal '" + goal.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void EditGoal()
+        {
+            GoalItem selected = SelectedTag<GoalItem>(_goalList);
+            if (selected == null) { Ui.Info(this, "Select a goal first."); return; }
+            if (!GoalEditDialog.Edit(this, selected, false)) return;
+            lock (_stateGate)
+            {
+                int index = _store.State.Goals.FindIndex(g => g.Id == selected.Id);
+                if (index >= 0 && !Object.ReferenceEquals(_store.State.Goals[index], selected))
+                    _store.State.Goals[index] = selected;
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Updated goal '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void CompleteGoal()
+        {
+            GoalItem selected = SelectedTag<GoalItem>(_goalList);
+            if (selected == null) { Ui.Info(this, "Select a goal first."); return; }
+            if (MessageBox.Show(this, "Mark goal '" + selected.Title + "' complete?", "Complete goal", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                GoalItem goal = _store.State.Goals.FirstOrDefault(g => g.Id == selected.Id);
+                if (goal != null)
+                {
+                    goal.Status = "completed";
+                    goal.UpdatedAt = TimeUtil.Now();
+                    _store.SaveState();
+                }
+            }
+            AppendTranscript("Aegis", "Completed goal '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void DeleteGoal()
+        {
+            GoalItem selected = SelectedTag<GoalItem>(_goalList);
+            if (selected == null) { Ui.Info(this, "Select a goal first."); return; }
+            if (MessageBox.Show(this, "Delete goal '" + selected.Title + "'? Linked projects and tasks are kept.", "Delete goal", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                GoalItem goal = _store.State.Goals.FirstOrDefault(g => g.Id == selected.Id);
+                if (goal != null) { goal.Deleted = true; goal.UpdatedAt = now; }
+                foreach (ProjectItem project in _store.State.Projects.Where(p => p.GoalId == selected.Id))
+                {
+                    project.GoalId = "";
+                    project.UpdatedAt = now;
+                }
+                foreach (TaskItem task in _store.State.Tasks.Where(t => t.GoalId == selected.Id))
+                {
+                    task.GoalId = "";
+                    task.UpdatedAt = now;
+                }
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Deleted goal '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Calendar handlers
+        // ----------------------------------------------------------------------------------------
+        private void AddEvent()
+        {
+            CalendarEvent calendarEvent = new CalendarEvent();
+            calendarEvent.Source = "manual";
+            if (!EventEditDialog.Edit(this, calendarEvent, true)) return;
+            lock (_stateGate)
+            {
+                _store.State.Events.Add(calendarEvent);
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Added calendar event '" + calendarEvent.Title + "' starting " + TimeUtil.FormatDateTime(calendarEvent.StartAt) + ".", Color.Black);
+            RefreshAll();
+        }
+
+        private void EditEvent()
+        {
+            CalendarEvent selected = SelectedTag<CalendarEvent>(_eventList);
+            if (selected == null) { Ui.Info(this, "Select an event first."); return; }
+            if (String.Equals(selected.Source, GoogleCalendarSync.SourceName, StringComparison.OrdinalIgnoreCase))
+            {
+                Ui.Info(this, "Google Calendar events are read-only in Aegis (only read-only calendar access is requested). Edit or delete the event in Google Calendar and press Sync Google; removed events are cleared from the plan automatically.");
+                return;
+            }
+            if (!EventEditDialog.Edit(this, selected, false)) return;
+            lock (_stateGate)
+            {
+                int index = _store.State.Events.FindIndex(e => e.Id == selected.Id);
+                if (index >= 0 && !Object.ReferenceEquals(_store.State.Events[index], selected))
+                    _store.State.Events[index] = selected;
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Updated event '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void DeleteEvent()
+        {
+            CalendarEvent selected = SelectedTag<CalendarEvent>(_eventList);
+            if (selected == null) { Ui.Info(this, "Select an event first."); return; }
+            if (String.Equals(selected.Source, GoogleCalendarSync.SourceName, StringComparison.OrdinalIgnoreCase))
+            {
+                Ui.Info(this, "Google Calendar events are read-only in Aegis. Delete the event in Google Calendar and press Sync Google; Aegis will remove it automatically.");
+                return;
+            }
+            if (MessageBox.Show(this, "Delete event '" + selected.Title + "'?", "Delete event", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                CalendarEvent calendarEvent = _store.State.Events.FirstOrDefault(e => e.Id == selected.Id);
+                if (calendarEvent != null)
+                {
+                    calendarEvent.Deleted = true;
+                    calendarEvent.UpdatedAt = TimeUtil.Now();
+                    _store.SaveState();
+                }
+            }
+            AppendTranscript("Aegis", "Deleted event '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Memory handlers
+        // ----------------------------------------------------------------------------------------
+        private void AddMemory()
+        {
+            MemoryItem memory = new MemoryItem();
+            if (!MemoryEditDialog.Edit(this, memory, true)) return;
+            lock (_stateGate)
+            {
+                _store.State.Memories.Add(memory);
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Remembered: '" + memory.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void EditMemory()
+        {
+            MemoryItem selected = SelectedTag<MemoryItem>(_memoryList);
+            if (selected == null) { Ui.Info(this, "Select a memory first."); return; }
+            if (!MemoryEditDialog.Edit(this, selected, false)) return;
+            lock (_stateGate)
+            {
+                int index = _store.State.Memories.FindIndex(m => m.Id == selected.Id);
+                if (index >= 0 && !Object.ReferenceEquals(_store.State.Memories[index], selected))
+                    _store.State.Memories[index] = selected;
+                _store.SaveState();
+            }
+            AppendTranscript("Aegis", "Updated memory '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        private void TogglePinMemory()
+        {
+            MemoryItem selected = SelectedTag<MemoryItem>(_memoryList);
+            if (selected == null) { Ui.Info(this, "Select a memory first."); return; }
+            lock (_stateGate)
+            {
+                MemoryItem memory = _store.State.Memories.FirstOrDefault(m => m.Id == selected.Id);
+                if (memory != null)
+                {
+                    memory.Pinned = !memory.Pinned;
+                    memory.UpdatedAt = TimeUtil.Now();
+                    _store.SaveState();
+                }
+            }
+            RefreshAll();
+        }
+
+        private void DeleteMemory()
+        {
+            MemoryItem selected = SelectedTag<MemoryItem>(_memoryList);
+            if (selected == null) { Ui.Info(this, "Select a memory first."); return; }
+            if (MessageBox.Show(this, "Forget memory '" + selected.Title + "'? This deletion syncs to your other devices.", "Forget memory", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                MemoryItem memory = _store.State.Memories.FirstOrDefault(m => m.Id == selected.Id);
+                if (memory != null)
+                {
+                    memory.Deleted = true;
+                    memory.UpdatedAt = TimeUtil.Now();
+                    _store.SaveState();
+                }
+            }
+            AppendTranscript("Aegis", "Forgot memory '" + selected.Title + "'.", Color.Black);
+            RefreshAll();
+        }
+
+        // ----------------------------------------------------------------------------------------
+        // Activity tab handlers
+        // ----------------------------------------------------------------------------------------
+        private void LoadActivityControlsLocked()
+        {
+            _activityEnabled.Checked = _store.Device.ActivityEnabled;
+            _activitySeconds.Value = Math.Max(15, Math.Min(300, _store.Device.ActivitySampleSeconds));
+            _activityRules.Text = ActivityClassifier.FormatRules(_store.State.Settings.ActivityRules);
+        }
+
+        private void SaveActivitySettings()
+        {
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                List<ActivityRule> rules = ActivityClassifier.ParseRules(_activityRules.Text);
+                _store.Device.ActivityEnabled = _activityEnabled.Checked;
+                _store.Device.ActivitySampleSeconds = Math.Max(15, Math.Min(300, (int)_activitySeconds.Value));
+                _store.Device.LastActivitySampleAt = 0;
+                _store.State.Settings.ActivityRules = rules;
+                _store.State.Settings.UpdatedAt = now;
+                _store.SaveState();
+                _store.SaveDevice();
+            }
+            _sampler.ResetCredit();
+            string message = _activityEnabled.Checked
+                ? "Activity tracking enabled on this PC. Only app names, categories and whole minutes are stored; the Aegis window and idle time are skipped."
+                : "Activity tracking disabled on this PC.";
+            SetStatus(message);
+            AppendTranscript("Aegis", message, Color.DarkSlateBlue);
+            RefreshAll();
+        }
+
+        private void ClearActivityHistory()
+        {
+            if (MessageBox.Show(this, "Delete all stored activity records? Devices you sync with will also receive the deletions on the next sync.", "Clear activity history", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                foreach (ActivityRecord record in _store.State.Activities.Where(a => !a.Deleted))
+                {
+                    record.Deleted = true;
+                    record.UpdatedAt = now;
+                }
+                _store.SaveState();
+            }
+            SetStatus("Activity history cleared.");
+            RefreshAll();
+        }
+    }
+}

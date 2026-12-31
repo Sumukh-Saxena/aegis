@@ -1,0 +1,32 @@
+# Windows build outputs
+windows/bin/
+
+# Android / Gradle build outputs
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# IDE & OS files
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local user state / secrets (never commit)
+state.json
+state.json.bak
+state.json.corrupt-*
+local.json
+local.json.bak
+secrets.dat
+*.aegisbackup
+logs/

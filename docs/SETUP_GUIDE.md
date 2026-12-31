@@ -1,0 +1,98 @@
+# Aegis Setup & Operations Guide
+
+## 1. Windows Installation & Usage
+
+1. Build (optional if using the prebuilt executable):
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\build.ps1
+   ```
+2. Run `D:\AEGIS\windows\bin\Aegis.exe`.
+   - No admin privileges or external installers are required (uses built-in .NET Framework 4.x).
+   - Data is stored under `%LocalAppData%\Aegis\` (`state.json`, `local.json`, DPAPI-encrypted `secrets.dat`, `logs\aegis.log`).
+3. **Background / Tray operation:** Closing the window minimizes Aegis to the system tray so scheduled reminders, briefings, activity sampling, and the optional LAN sync server keep running. Right-click the tray icon and choose **Exit** to stop completely.
+4. **Global push-to-talk shortcut:** Press `Ctrl+Shift+V` from anywhere to open Aegis and trigger one-shot voice recognition.
+
+## 2. Android Installation (Oppo Reno 13 5G / ColorOS)
+
+1. Build the debug APK:
+   ```powershell
+   cmd /c "android\gradlew.bat -p android assembleDebug --console=plain"
+   ```
+2. Transfer `D:\AEGIS\android\app\build\outputs\apk\debug\app-debug.apk` to your phone (or run `adb install -r android\app\build\outputs\apk\debug\app-debug.apk` with USB debugging enabled) and install it.
+3. App data is stored privately inside Android internal storage (`filesDir`: `state.json`, `local.json`, Keystore-encrypted `secrets.dat`). No cloud backup (`allowBackup="false"`).
+
+### Oppo / ColorOS Background Operation Checklist
+
+ColorOS aggressively kills background apps and delays alarms unless explicitly permitted. After installing on your Oppo Reno 13 5G:
+
+1. **Notifications:** Grant notification permission when prompted (Settings → Apps → App management → Aegis → Notifications → Allow).
+2. **Battery optimization:** Settings → Apps → App management → Aegis → Battery usage → enable **Allow background activity** (and **Allow auto-launch** if shown).
+3. **Lock in Recents:** Open Recent Apps, tap the menu next to Aegis, and choose **Lock** so "Close All" does not terminate it.
+4. **Usage Access (opt-in activity monitoring):** Inside Aegis → **Activity** tab → tap **Grant usage access** → enable Aegis in Special app access. Only app labels and focus/neutral/distraction categories are stored.
+5. **Quick Settings Voice Tile:** Pull down the Quick Settings shade → Edit tiles → drag **Aegis Voice** into active tiles. Tapping it opens Aegis for a single push-to-talk command (never listens in the background).
+6. **Alarm timing note:** Aegis deliberately does not request exact-alarm special permission; reminders and briefings use Android's idle-tolerant inexact alarms (`setAndAllowWhileIdle`). Under strict Doze or ColorOS sleep modes, reminders may arrive slightly late.
+
+## 3. Voice Feature Setup
+
+### Windows
+- **Speech recognition:** Settings → Time & language → Speech → ensure a speech language pack is installed. Settings → Privacy & security → Microphone → allow desktop apps to access the microphone.
+- **Speech output:** In Aegis → **Settings → Voice**, pick an installed voice, rate (`-10` to `+10`), volume (`0`–`100`), communication style (`Minimal`, `Professional`, `Direct`, `Strict`, `Calm`), and quiet hours (`HH:mm`). Click **Test voice** to verify.
+- **Mute awareness:** Speech is suppressed during quiet hours (for non-user-initiated reminders/briefings) and when Windows master waveform output is muted.
+
+### Android
+- **On-device speech recognition:** Requires Android 12+ with an offline language pack downloaded (Settings → System / Additional settings → Keyboard & input → Google Voice Typing / On-device speech recognition → download English or your preferred language). Aegis **never** falls back to a network recognizer.
+- **Offline TTS voices:** Settings → System → Text-to-speech output → install local voice data. Aegis skips voices flagged `KEY_FEATURE_NETWORK_SYNTHESIS`.
+- **Silent/Vibrate & Quiet Hours:** Spoken reminders and briefings are automatically suppressed when the phone is in silent/vibrate mode or during quiet hours.
+- **Wake-word:** Disabled by design; Aegis never records audio in the background.
+
+## 4. Google Calendar Integration (Read-Only OAuth)
+
+Aegis requests only `https://www.googleapis.com/auth/calendar.readonly` — it never modifies or deletes Google Calendar events.
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or pick) a project.
+2. Enable the **Google Calendar API**.
+3. Configure the **OAuth consent screen** (External → Testing; add your own Gmail address as a test user).
+4. Create Credentials → **OAuth client ID** → Application type: **Desktop app**.
+5. Copy the **Client ID** and **Client Secret**.
+6. In Aegis (Windows **Settings → AI & Google**, Android **Settings → Optional AI & Google Calendar**), paste the Client ID, Client Secret, and Calendar ID (`primary` by default). Secrets are stored encrypted locally (DPAPI / Android Keystore).
+7. On the **Calendar** tab, click **Connect Google**. Your browser opens for consent, redirects back to `http://127.0.0.1:<port>/` with CSRF state verification, and imports events from 7 days ago to 30 days ahead.
+8. Manual events in Aegis are never overwritten or deleted by Google sync. All-day and transparent ("free") Google events are marked non-busy so they do not eat into scheduling capacity.
+
+## 5. Cross-Device LAN Sync & Encrypted Backups
+
+Both Windows and Android can run an encrypted peer-to-peer LAN sync server (no cloud server required).
+
+1. Connect both your Windows laptop and Oppo phone to the same Wi-Fi network.
+2. Pick a strong shared **Sync passphrase** and enter the **exact same passphrase** in Settings on both devices.
+3. On one device (usually Windows): enable **LAN sync server** (default port `8765`). If Windows Firewall prompts, allow Aegis on **Private networks**.
+4. Note that device's LAN IP (shown in Android Settings or via `ipconfig` on Windows), e.g., `http://192.168.1.10:8765`.
+5. On the other device: enter that URL in **Peer URL** and tap **Sync now**.
+6. **Note on speed:** Key derivation uses PBKDF2-HMAC-SHA1 with 120,000 iterations for security, so each sync round-trip takes ~5–15 seconds depending on hardware. Sync always runs in the background without freezing the UI.
+7. **Encrypted backups:** Export/Import `.aegisbackup` files from Settings (or Backup/Restore on Windows). Backups contain all shared state and device preferences (excluding API keys, OAuth tokens, and sync passphrase), protected with your chosen passphrase and HMAC-SHA256 tamper verification. Backups exported on Windows restore cleanly on Android and vice versa.
+
+## 6. Optional Local AI (Ollama / LM Studio)
+
+Aegis works 100% offline with zero AI APIs. If you want optional conversational answers or an extra AI advisor voice in Council mode:
+
+1. Install [Ollama](https://ollama.com/) (or LM Studio) locally and pull a model (e.g., `ollama pull llama3.1`).
+2. In Aegis Settings → AI & Google:
+   - Enable **optional OpenAI-compatible AI**.
+   - Windows Base URL: `http://localhost:11434/v1` (Android on same Wi-Fi: `http://<windows-ip>:11434/v1`).
+   - Model: `llama3.1` (leave API key blank for local Ollama).
+   - Optionally enable **Add AI advisor voice to Council mode**.
+3. The LLM receives read-only local context (top tasks, warnings, capacity, pinned/important memories, recent insights) and cannot mutate state directly. If it is offline or unreachable, all local features continue normally.
+
+## 7. Document & Roadmap Import
+
+Import any Markdown checklist, syllabus, or learning roadmap (`.md` / `.txt`):
+
+```markdown
+# Systems Course due 2027-05-15
+
+## Week 1
+- [ ] Read chapter 1 (60 min) (high priority)
+- [ ] Complete lab setup - 45 minutes due Friday
+- [x] Install toolchain
+```
+
+Aegis extracts the project title/deadline, section notes, durations, priorities, due dates, and completion status, skipping duplicate titles inside the same project.

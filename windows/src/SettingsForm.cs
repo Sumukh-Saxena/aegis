@@ -1,0 +1,576 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+
+namespace Aegis.Windows
+{
+    /// <summary>
+    /// All Aegis settings in one dialog. Edits happen on copies and are committed atomically on OK while
+    /// holding the caller's state lock, so cancelling never leaves half-applied changes.
+    /// </summary>
+    public sealed class SettingsForm : Form
+    {
+        private readonly LocalStore _store;
+        private readonly object _stateGate;
+        private readonly SharedSettings _settings;
+        private readonly DeviceSettings _device;
+        private readonly LocalSecrets _secrets;
+        private readonly SpeechService _testSpeech = new SpeechService();
+        private readonly TabControl _tabs;
+
+        // General
+        private readonly TextBox _userName = new TextBox();
+        private readonly NumericUpDown _dailyCapacity = new NumericUpDown();
+        private readonly NumericUpDown _weekendCapacity = new NumericUpDown();
+        private readonly NumericUpDown _defaultTaskMinutes = new NumericUpDown();
+        private readonly NumericUpDown _bufferMinutes = new NumericUpDown();
+        private readonly NumericUpDown _reminderLead = new NumericUpDown();
+        private readonly NumericUpDown _overcommit = new NumericUpDown();
+        private readonly NumericUpDown _neglectDays = new NumericUpDown();
+        private readonly NumericUpDown _rescheduleAlerts = new NumericUpDown();
+        private readonly DateTimePicker _workdayStart = TimePicker(8 * 60);
+        private readonly DateTimePicker _workdayEnd = TimePicker(22 * 60);
+        private readonly CheckBox[] _workingDays = new CheckBox[7];
+        private readonly CheckBox _proactive = new CheckBox();
+
+        // Briefings
+        private readonly CheckBox _morningEnabled = new CheckBox();
+        private readonly DateTimePicker _morningTime = TimePicker(8 * 60);
+        private readonly CheckBox _eveningEnabled = new CheckBox();
+        private readonly DateTimePicker _eveningTime = TimePicker(21 * 60);
+        private readonly CheckBox _weeklyEnabled = new CheckBox();
+        private readonly DateTimePicker _weeklyTime = TimePicker(17 * 60);
+        private readonly ComboBox _weeklyDay = new ComboBox();
+
+        // Voice
+        private readonly ComboBox _voice = new ComboBox();
+        private readonly NumericUpDown _rate = new NumericUpDown();
+        private readonly NumericUpDown _volume = new NumericUpDown();
+        private readonly ComboBox _style = new ComboBox();
+        private readonly DateTimePicker _quietStart = TimePicker(22 * 60);
+        private readonly DateTimePicker _quietEnd = TimePicker(7 * 60);
+        private readonly CheckBox _speakReminders = new CheckBox();
+
+        // AI & Google
+        private readonly CheckBox _llmEnabled = new CheckBox();
+        private readonly TextBox _llmBaseUrl = new TextBox();
+        private readonly TextBox _llmModel = new TextBox();
+        private readonly TextBox _llmApiKey = new TextBox();
+        private readonly CheckBox _councilUseLlm = new CheckBox();
+        private readonly TextBox _googleClientId = new TextBox();
+        private readonly TextBox _googleClientSecret = new TextBox();
+        private readonly TextBox _googleCalendarId = new TextBox();
+
+        // Sync
+        private readonly CheckBox _syncServerEnabled = new CheckBox();
+        private readonly NumericUpDown _syncPort = new NumericUpDown();
+        private readonly TextBox _syncPassphrase = new TextBox();
+        private readonly TextBox _syncPeerUrl = new TextBox();
+
+        public SettingsForm(LocalStore store, object stateGate)
+        {
+            _store = store;
+            _stateGate = stateGate;
+            _settings = LocalStore.Deserialize<SharedSettings>(LocalStore.Serialize(store.State.Settings));
+            _device = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(store.Device));
+            _secrets = LocalStore.Deserialize<LocalSecrets>(LocalStore.Serialize(store.Secrets));
+            _settings.Normalize();
+            _device.Normalize();
+            _secrets.Normalize();
+
+            Text = "Aegis settings";
+            AutoScaleMode = AutoScaleMode.Font;
+            Font = Ui.BodyFont;
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            ClientSize = new Size(760, 640);
+            MinimumSize = new Size(700, 560);
+            Padding = new Padding(10);
+
+            _tabs = new TabControl();
+            _tabs.Dock = DockStyle.Fill;
+            _tabs.TabPages.Add(BuildGeneralTab());
+            _tabs.TabPages.Add(BuildBriefingsTab());
+            _tabs.TabPages.Add(BuildVoiceTab());
+            _tabs.TabPages.Add(BuildAiTab());
+            _tabs.TabPages.Add(BuildSyncTab());
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.Height = 46;
+            Button cancel = new Button();
+            cancel.Text = "Cancel";
+            cancel.DialogResult = DialogResult.Cancel;
+            cancel.AutoSize = true;
+            cancel.MinimumSize = new Size(90, 30);
+            Button ok = new Button();
+            ok.Text = "Save settings";
+            ok.AutoSize = true;
+            ok.MinimumSize = new Size(110, 30);
+            ok.Click += delegate { TrySave(); };
+            buttons.Controls.Add(cancel);
+            buttons.Controls.Add(ok);
+            Controls.Add(_tabs);
+            Controls.Add(buttons);
+            AcceptButton = ok;
+            CancelButton = cancel;
+
+            LoadValues();
+            FormClosed += delegate { _testSpeech.Dispose(); };
+        }
+
+        private static DateTimePicker TimePicker(int minute)
+        {
+            DateTimePicker picker = new DateTimePicker();
+            picker.Format = DateTimePickerFormat.Time;
+            picker.ShowUpDown = true;
+            picker.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, minute)));
+            return picker;
+        }
+
+        private static int MinuteOf(DateTimePicker picker)
+        {
+            return picker.Value.Hour * 60 + picker.Value.Minute;
+        }
+
+        private static TabPage NewTab(string title)
+        {
+            TabPage page = new TabPage(title);
+            page.Padding = new Padding(4);
+            page.UseVisualStyleBackColor = true;
+            return page;
+        }
+
+        private static TableLayoutPanel NewTable()
+        {
+            TableLayoutPanel table = new TableLayoutPanel();
+            table.Dock = DockStyle.Fill;
+            table.AutoScroll = true;
+            table.ColumnCount = 2;
+            table.Padding = new Padding(14, 12, 14, 12);
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 380));
+            return table;
+        }
+
+        private static void AddRow(TableLayoutPanel table, string label, Control control)
+        {
+            int row = table.RowCount;
+            table.RowCount = row + 1;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Label caption = new Label();
+            caption.Text = label;
+            caption.AutoSize = true;
+            caption.Anchor = AnchorStyles.Left;
+            caption.Margin = new Padding(0, 7, 8, 4);
+            table.Controls.Add(caption, 0, row);
+            control.Anchor = AnchorStyles.Left;
+            control.Margin = new Padding(0, 4, 0, 4);
+            table.Controls.Add(control, 1, row);
+        }
+
+        private static void AddControl(TableLayoutPanel table, Control control)
+        {
+            int row = table.RowCount;
+            table.RowCount = row + 1;
+            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            control.Margin = new Padding(0, 4, 0, 4);
+            table.Controls.Add(control, 0, row);
+            table.SetColumnSpan(control, 2);
+        }
+
+        private static void AddHint(TableLayoutPanel table, string text)
+        {
+            Label hint = new Label();
+            hint.Text = text;
+            hint.AutoSize = true;
+            hint.MaximumSize = new Size(620, 0);
+            hint.ForeColor = Color.DimGray;
+            hint.Margin = new Padding(0, 10, 0, 4);
+            AddControl(table, hint);
+        }
+
+        private static NumericUpDown Number(int min, int max, int decimalPlaces, decimal increment)
+        {
+            NumericUpDown number = new NumericUpDown();
+            number.Minimum = min;
+            number.Maximum = max;
+            number.DecimalPlaces = decimalPlaces;
+            number.Increment = increment;
+            number.Width = 120;
+            return number;
+        }
+
+        private static void PrepareCombo(ComboBox combo, bool editable)
+        {
+            combo.DropDownStyle = editable ? ComboBoxStyle.DropDown : ComboBoxStyle.DropDownList;
+            combo.Width = 260;
+        }
+
+        private TabPage BuildGeneralTab()
+        {
+            TabPage page = NewTab("General");
+            TableLayoutPanel table = NewTable();
+            _userName.Width = 280;
+            AddRow(table, "Your name (used in briefings)", _userName);
+            PrepareNumber(_dailyCapacity, 0, 1440, 15);
+            AddRow(table, "Working-day capacity (minutes)", _dailyCapacity);
+            PrepareNumber(_weekendCapacity, 0, 1440, 15);
+            AddRow(table, "Non-working-day capacity (minutes)", _weekendCapacity);
+            PrepareNumber(_defaultTaskMinutes, 5, 600, 5);
+            AddRow(table, "Default task length (minutes)", _defaultTaskMinutes);
+            PrepareNumber(_bufferMinutes, 0, 120, 5);
+            AddRow(table, "Buffer between planned blocks (minutes)", _bufferMinutes);
+            PrepareNumber(_reminderLead, 0, 240, 5);
+            AddRow(table, "Remind me before a deadline (minutes)", _reminderLead);
+            AddRow(table, "Working-day start", _workdayStart);
+            AddRow(table, "Working-day end", _workdayEnd);
+            FlowLayoutPanel days = new FlowLayoutPanel();
+            days.AutoSize = true;
+            days.WrapContents = true;
+            string[] names = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
+            for (int i = 0; i < 7; i++)
+            {
+                _workingDays[i] = new CheckBox();
+                _workingDays[i].Text = names[i];
+                _workingDays[i].AutoSize = true;
+                days.Controls.Add(_workingDays[i]);
+            }
+            AddRow(table, "Working days", days);
+            PrepareNumber(_overcommit, 0.5m, 3.0m, 1, 0.1m);
+            AddRow(table, "Overcommit alert threshold (load ratio)", _overcommit);
+            PrepareNumber(_neglectDays, 1, 90, 0, 1);
+            AddRow(table, "Neglect alert after (days without progress)", _neglectDays);
+            PrepareNumber(_rescheduleAlerts, 1, 50, 0, 1);
+            AddRow(table, "Insight after a task is rescheduled this many times", _rescheduleAlerts);
+            _proactive.Text = "Show proactive risk alerts while Aegis is running";
+            _proactive.AutoSize = true;
+            AddControl(table, _proactive);
+            AddHint(table, "Capacity and working hours are used by the planner to find realistic free blocks between your calendar events. All values are generic and come only from your own settings and data.");
+            Button openFolder = new Button();
+            openFolder.Text = "Open data folder";
+            openFolder.AutoSize = true;
+            openFolder.Click += delegate
+            {
+                try { Process.Start("explorer.exe", _store.DirectoryPath); }
+                catch (Exception exception) { Ui.Info(this, "Could not open the data folder: " + exception.Message); }
+            };
+            AddControl(table, openFolder);
+            Label folder = new Label();
+            folder.Text = "Data folder: " + _store.DirectoryPath;
+            folder.AutoSize = true;
+            folder.ForeColor = Color.DimGray;
+            AddControl(table, folder);
+            page.Controls.Add(table);
+            return page;
+        }
+
+        private static void PrepareNumber(NumericUpDown number, int min, int max, int increment)
+        {
+            number.Minimum = min;
+            number.Maximum = max;
+            number.Increment = increment;
+            number.Width = 120;
+        }
+
+        private static void PrepareNumber(NumericUpDown number, decimal min, decimal max, int decimalPlaces, decimal increment)
+        {
+            number.Minimum = min;
+            number.Maximum = max;
+            number.DecimalPlaces = decimalPlaces;
+            number.Increment = increment;
+            number.Width = 120;
+        }
+
+        private TabPage BuildBriefingsTab()
+        {
+            TabPage page = NewTab("Briefings");
+            TableLayoutPanel table = NewTable();
+            _morningEnabled.Text = "Morning briefing enabled";
+            _morningEnabled.AutoSize = true;
+            AddControl(table, _morningEnabled);
+            AddRow(table, "Morning briefing time", _morningTime);
+            _eveningEnabled.Text = "Evening briefing enabled";
+            _eveningEnabled.AutoSize = true;
+            AddControl(table, _eveningEnabled);
+            AddRow(table, "Evening briefing time", _eveningTime);
+            _weeklyEnabled.Text = "Weekly review enabled";
+            _weeklyEnabled.AutoSize = true;
+            AddControl(table, _weeklyEnabled);
+            _weeklyDay.Items.AddRange(new object[] { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" });
+            _weeklyDay.DropDownStyle = ComboBoxStyle.DropDownList;
+            _weeklyDay.Width = 160;
+            AddRow(table, "Weekly review day", _weeklyDay);
+            AddRow(table, "Weekly review time", _weeklyTime);
+            AddHint(table, "Scheduled briefings are off by default and run only while Aegis is running on this PC. They are skipped during quiet hours (see the Voice tab) and delivered once per scheduled day. You can always ask for a morning, evening or weekly briefing manually from the Now tab, by typing 'briefing' / 'weekly briefing', or by voice.");
+            return page;
+        }
+
+        private TabPage BuildVoiceTab()
+        {
+            TabPage page = NewTab("Voice");
+            TableLayoutPanel table = NewTable();
+            PrepareCombo(_voice, false);
+            _voice.Width = 300;
+            _voice.Items.Add("(system default voice)");
+            foreach (string name in SpeechService.InstalledVoices()) _voice.Items.Add(name);
+            AddRow(table, "Windows voice", _voice);
+            Button test = new Button();
+            test.Text = "Test voice";
+            test.AutoSize = true;
+            test.Click += delegate { TestVoice(); };
+            AddRow(table, "", test);
+            PrepareNumber(_rate, -10, 10, 1);
+            AddRow(table, "Speaking rate (-10 slow .. 10 fast)", _rate);
+            PrepareNumber(_volume, 0, 100, 5);
+            AddRow(table, "Volume (0-100, 0 disables speech)", _volume);
+            PrepareCombo(_style, false);
+            _style.Items.AddRange(new object[] { "Direct", "Calm", "Strict", "Professional", "Minimal" });
+            _style.Width = 200;
+            AddRow(table, "Communication style", _style);
+            AddRow(table, "Quiet hours start", _quietStart);
+            AddRow(table, "Quiet hours end (may be after midnight)", _quietEnd);
+            _speakReminders.Text = "Speak due reminders aloud (when not in quiet hours)";
+            _speakReminders.AutoSize = true;
+            AddControl(table, _speakReminders);
+            AddHint(table, "Aegis speaks only when you press Push to talk / Test voice, or when an enabled reminder or briefing is delivered. It never listens in the background: the microphone is opened for one-shot recognition only while you hold the Push to talk action, then switched off. Text replies always work even if audio is unavailable.");
+            return page;
+        }
+
+        private TabPage BuildAiTab()
+        {
+            TabPage page = NewTab("AI & Google");
+            TableLayoutPanel table = NewTable();
+            _llmEnabled.Text = "Enable optional AI assistance (OpenAI-compatible endpoint)";
+            _llmEnabled.AutoSize = true;
+            AddControl(table, _llmEnabled);
+            _llmBaseUrl.Width = 340;
+            AddRow(table, "Base URL", _llmBaseUrl);
+            _llmModel.Width = 340;
+            AddRow(table, "Model", _llmModel);
+            _llmApiKey.Width = 340;
+            _llmApiKey.UseSystemPasswordChar = true;
+            AddRow(table, "API key (leave empty for local servers)", _llmApiKey);
+            _councilUseLlm.Text = "Include the AI as one extra advisor in Council decisions";
+            _councilUseLlm.AutoSize = true;
+            AddControl(table, _councilUseLlm);
+            AddHint(table, "Optional only. Works with a local OpenAI-compatible server such as Ollama (http://localhost:11434/v1) or LM Studio (http://localhost:1234/v1); no paid service is required. The API key is stored in Windows DPAPI-encrypted secrets.dat and is never synced or exported. If the endpoint is unreachable, Aegis reports the error and all local features keep working.");
+            _googleClientId.Width = 340;
+            AddRow(table, "Google OAuth client ID", _googleClientId);
+            _googleClientSecret.Width = 340;
+            _googleClientSecret.UseSystemPasswordChar = true;
+            AddRow(table, "Google OAuth client secret", _googleClientSecret);
+            _googleCalendarId.Width = 340;
+            AddRow(table, "Google calendar ID", _googleCalendarId);
+            AddHint(table, "Google Calendar is read-only and optional. In Google Cloud Console: create a project, enable the Google Calendar API, configure the OAuth consent screen (add your own Google account as a test user), then create an OAuth client ID of type 'Desktop app'. Paste the client ID and secret here, save, then use Connect Google on the Calendar tab. A browser will open for consent; Aegis receives the redirect on 127.0.0.1. Only events from the last 7 days to the next 30 days are imported.");
+            return page;
+        }
+
+        private TabPage BuildSyncTab()
+        {
+            TabPage page = NewTab("Sync & Backup");
+            TableLayoutPanel table = NewTable();
+            _syncServerEnabled.Text = "Run the sync server on this PC while Aegis is running";
+            _syncServerEnabled.AutoSize = true;
+            AddControl(table, _syncServerEnabled);
+            PrepareNumber(_syncPort, 1024, 65535, 1);
+            AddRow(table, "Sync server port (TCP)", _syncPort);
+            _syncPassphrase.Width = 340;
+            _syncPassphrase.UseSystemPasswordChar = true;
+            AddRow(table, "Sync passphrase", _syncPassphrase);
+            _syncPeerUrl.Width = 340;
+            AddRow(table, "Peer sync URL (for Sync now)", _syncPeerUrl);
+            AddHint(table, "Sync is device-to-device over your local network and optional; no cloud account is involved. The same passphrase must be set on both devices. State is encrypted on the device (PBKDF2-HMAC-SHA1, 120000 iterations, AES-256-CBC + HMAC-SHA256) before it is sent; the server only merges the newest changes and returns encrypted merged state. Open TCP port on this PC if Windows Firewall asks. The passphrase is stored encrypted with Windows DPAPI and is never synced or exported.");
+            AddHint(table, "To sync PC -> Android: set this PC's peer URL on Android to http://<this-PC-IP>:<port> and run sync there. To sync Android -> PC: enter http://<android-ip>:<port> above and press Sync now. Peer URL format: http://192.168.1.10:8765");
+            AddHint(table, "Backup and recovery: use 'Backup / restore' on the Now tab to export or import a passphrase-encrypted backup file. Local state is also protected against corruption: state.json.bak is kept and unreadable files are quarantined automatically.");
+            return page;
+        }
+
+        private void LoadValues()
+        {
+            _userName.Text = _settings.UserName ?? "";
+            _dailyCapacity.Value = Math.Max(0, Math.Min(1440, _settings.DailyCapacityMinutes));
+            _weekendCapacity.Value = Math.Max(0, Math.Min(1440, _settings.WeekendCapacityMinutes));
+            _defaultTaskMinutes.Value = Math.Max(5, Math.Min(600, _settings.DefaultTaskMinutes));
+            _bufferMinutes.Value = Math.Max(0, Math.Min(120, _settings.BufferMinutes));
+            _reminderLead.Value = Math.Max(0, Math.Min(240, _settings.ReminderLeadMinutes));
+            _workdayStart.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _settings.WorkdayStartMinute)));
+            _workdayEnd.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _settings.WorkdayEndMinute == 1440 ? 1439 : _settings.WorkdayEndMinute)));
+            for (int i = 0; i < 7; i++) _workingDays[i].Checked = _settings.WorkingDays.Contains(i + 1);
+            _overcommit.Value = Math.Max(0.5m, Math.Min(3.0m, (decimal)_settings.OvercommitThreshold));
+            _neglectDays.Value = Math.Max(1, Math.Min(90, _settings.NeglectDays));
+            _rescheduleAlerts.Value = Math.Max(1, Math.Min(50, _settings.RescheduleAlertCount));
+            _proactive.Checked = _settings.ProactiveReminders;
+
+            _morningEnabled.Checked = _settings.MorningBriefingEnabled;
+            _morningTime.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _settings.MorningBriefingMinute)));
+            _eveningEnabled.Checked = _settings.EveningBriefingEnabled;
+            _eveningTime.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _settings.EveningBriefingMinute)));
+            _weeklyEnabled.Checked = _settings.WeeklyBriefingEnabled;
+            _weeklyTime.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _settings.WeeklyBriefingMinute)));
+            _weeklyDay.SelectedIndex = Math.Max(0, Math.Min(6, _settings.WeeklyBriefingDay - 1));
+
+            _voice.SelectedIndex = 0;
+            if (!String.IsNullOrWhiteSpace(_device.VoiceName))
+            {
+                for (int i = 1; i < _voice.Items.Count; i++)
+                {
+                    if (String.Equals(Convert.ToString(_voice.Items[i]), _device.VoiceName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _voice.SelectedIndex = i;
+                        break;
+                    }
+                }
+            }
+            _rate.Value = Math.Max(-10, Math.Min(10, _device.SpeakingRate));
+            _volume.Value = Math.Max(0, Math.Min(100, _device.Volume));
+            _style.SelectedIndex = 0;
+            for (int i = 0; i < _style.Items.Count; i++)
+                if (String.Equals(Convert.ToString(_style.Items[i]), _device.CommunicationStyle, StringComparison.OrdinalIgnoreCase)) _style.SelectedIndex = i;
+            _quietStart.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _device.QuietStartMinute)));
+            _quietEnd.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _device.QuietEndMinute)));
+            _speakReminders.Checked = _device.SpeakReminders;
+
+            _llmEnabled.Checked = _device.LlmEnabled;
+            _llmBaseUrl.Text = _device.LlmBaseUrl ?? "";
+            _llmModel.Text = _device.LlmModel ?? "";
+            _llmApiKey.Text = _secrets.LlmApiKey ?? "";
+            _councilUseLlm.Checked = _device.CouncilUseLlm;
+            _googleClientId.Text = _device.GoogleClientId ?? "";
+            _googleClientSecret.Text = _secrets.GoogleClientSecret ?? "";
+            _googleCalendarId.Text = _device.GoogleCalendarId ?? "";
+
+            _syncServerEnabled.Checked = _device.SyncServerEnabled;
+            _syncPort.Value = Math.Max(1024, Math.Min(65535, _device.SyncPort));
+            _syncPassphrase.Text = _secrets.SyncPassphrase ?? "";
+            _syncPeerUrl.Text = _device.SyncPeerUrl ?? "";
+        }
+
+        private void TestVoice()
+        {
+            DeviceSettings temp = new DeviceSettings();
+            temp.VoiceName = _voice.SelectedIndex > 0 ? Convert.ToString(_voice.SelectedItem) : "";
+            temp.SpeakingRate = (int)_rate.Value;
+            temp.Volume = (int)_volume.Value;
+            temp.CommunicationStyle = Convert.ToString(_style.SelectedItem ?? "Direct");
+            try
+            {
+                _testSpeech.Speak("This is how Aegis will sound.", temp);
+            }
+            catch (Exception exception)
+            {
+                Ui.Info(this, "Speech could not be produced. Check Windows audio and installed voices." + Environment.NewLine + exception.Message);
+            }
+        }
+
+        private bool ApplyControls()
+        {
+            if (_syncServerEnabled.Checked && String.IsNullOrWhiteSpace(_syncPassphrase.Text))
+            {
+                _tabs.SelectedIndex = 4;
+                Ui.Info(this, "Set a sync passphrase before enabling the sync server. Use the same passphrase on both devices.");
+                _syncPassphrase.Focus();
+                return false;
+            }
+            if (_llmEnabled.Checked)
+            {
+                string baseUrl = _llmBaseUrl.Text.Trim();
+                if (!baseUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !baseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    _tabs.SelectedIndex = 3;
+                    Ui.Info(this, "The AI base URL must start with http:// or https:// (for example http://localhost:11434/v1).");
+                    _llmBaseUrl.Focus();
+                    return false;
+                }
+                if (_llmModel.Text.Trim().Length == 0)
+                {
+                    _tabs.SelectedIndex = 3;
+                    Ui.Info(this, "Enter the model name for the optional AI endpoint.");
+                    _llmModel.Focus();
+                    return false;
+                }
+            }
+
+            _settings.UserName = _userName.Text.Trim();
+            _settings.DailyCapacityMinutes = (int)_dailyCapacity.Value;
+            _settings.WeekendCapacityMinutes = (int)_weekendCapacity.Value;
+            _settings.DefaultTaskMinutes = (int)_defaultTaskMinutes.Value;
+            _settings.BufferMinutes = (int)_bufferMinutes.Value;
+            _settings.ReminderLeadMinutes = (int)_reminderLead.Value;
+            _settings.WorkdayStartMinute = MinuteOf(_workdayStart);
+            _settings.WorkdayEndMinute = MinuteOf(_workdayEnd);
+            if (_settings.WorkdayEndMinute <= _settings.WorkdayStartMinute)
+            {
+                _tabs.SelectedIndex = 0;
+                Ui.Info(this, "The working-day end time must be after the start time.");
+                return false;
+            }
+            List<int> workingDays = new List<int>();
+            for (int i = 0; i < 7; i++) if (_workingDays[i].Checked) workingDays.Add(i + 1);
+            if (workingDays.Count == 0)
+            {
+                _tabs.SelectedIndex = 0;
+                Ui.Info(this, "Select at least one working day (or set both capacities to zero if you do not want a plan).");
+                return false;
+            }
+            _settings.WorkingDays = workingDays;
+            _settings.OvercommitThreshold = (double)_overcommit.Value;
+            _settings.NeglectDays = (int)_neglectDays.Value;
+            _settings.RescheduleAlertCount = (int)_rescheduleAlerts.Value;
+            _settings.ProactiveReminders = _proactive.Checked;
+            _settings.MorningBriefingEnabled = _morningEnabled.Checked;
+            _settings.MorningBriefingMinute = MinuteOf(_morningTime);
+            _settings.EveningBriefingEnabled = _eveningEnabled.Checked;
+            _settings.EveningBriefingMinute = MinuteOf(_eveningTime);
+            _settings.WeeklyBriefingEnabled = _weeklyEnabled.Checked;
+            _settings.WeeklyBriefingDay = _weeklyDay.SelectedIndex + 1;
+            _settings.WeeklyBriefingMinute = MinuteOf(_weeklyTime);
+            _settings.UpdatedAt = TimeUtil.Now();
+
+            _device.VoiceName = _voice.SelectedIndex > 0 ? Convert.ToString(_voice.SelectedItem) : "";
+            _device.SpeakingRate = (int)_rate.Value;
+            _device.Volume = (int)_volume.Value;
+            _device.CommunicationStyle = Convert.ToString(_style.SelectedItem ?? "Direct");
+            _device.QuietStartMinute = MinuteOf(_quietStart);
+            _device.QuietEndMinute = MinuteOf(_quietEnd);
+            _device.SpeakReminders = _speakReminders.Checked;
+            _device.LlmEnabled = _llmEnabled.Checked;
+            _device.LlmBaseUrl = _llmBaseUrl.Text.Trim();
+            _device.LlmModel = _llmModel.Text.Trim();
+            _device.CouncilUseLlm = _councilUseLlm.Checked;
+            _device.GoogleClientId = _googleClientId.Text.Trim();
+            _device.GoogleCalendarId = String.IsNullOrWhiteSpace(_googleCalendarId.Text) ? "primary" : _googleCalendarId.Text.Trim();
+            _device.SyncServerEnabled = _syncServerEnabled.Checked;
+            _device.SyncPort = (int)_syncPort.Value;
+            _device.SyncPeerUrl = _syncPeerUrl.Text.Trim();
+            _device.Normalize();
+
+            _secrets.LlmApiKey = _llmApiKey.Text.Trim();
+            _secrets.GoogleClientSecret = _googleClientSecret.Text.Trim();
+            _secrets.SyncPassphrase = _syncPassphrase.Text;
+            _secrets.Normalize();
+            return true;
+        }
+
+        private void TrySave()
+        {
+            if (!ApplyControls()) return;
+            lock (_stateGate)
+            {
+                _store.State.Settings = _settings;
+                _store.Device = _device;
+                _store.Secrets = _secrets;
+                _store.SaveAll();
+            }
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+}
