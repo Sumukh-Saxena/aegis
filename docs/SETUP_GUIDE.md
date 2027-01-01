@@ -105,6 +105,21 @@ Both Windows and Android can run an encrypted peer-to-peer LAN sync server (no c
 
 Start a voice session from **Push to talk**, the Windows tray action or hotkey, or the Android tile. The app gives a capture cue and shows when the microphone is active. Press the voice button again to cancel. **Read reply** repeats the last response, **Edit transcript** lets you correct what Aegis heard, and **Voice diagnostics** shows the provider, microphone, recognition time, AI time, intent, tools, and errors for the current session.
 
+### First launch
+
+1. In the setup wizard, choose **Apply Groq defaults** and paste your existing key into the masked field. Save it separately on each device. Aegis stores it with DPAPI on Windows and Android Keystore protection on Android. The same key can authorize Groq reasoning, transcription and speech.
+2. Run the reasoning test, explicitly allow remote microphone audio, then record a short phrase. Enable cloud voice if you want to test an Orpheus voice. The defaults are `openai/gpt-oss-120b`, `whisper-large-v3-turbo` and `canopylabs/orpheus-v1-english`. Select `openai/gpt-oss-20b` for lighter reasoning. Replies over the Orpheus input limit use the native voice. [Groq transcription](https://console.groq.com/docs/speech-to-text), [Orpheus voices and limits](https://console.groq.com/docs/text-to-speech/orpheus).
+3. Optionally start Ollama on your laptop and install `qwen3:4b` in Ollama. In Aegis, enable local fallback and detect installed models at `http://localhost:11434/v1`. Aegis only connects to a fallback on the same device. It stays usable on your phone through Groq or the offline engines when the laptop is off. [Ollama qwen3:4b](https://ollama.com/library/qwen3:4b).
+4. For calendar authorization and device sync, follow the Google Calendar and LAN sync sections above. Enable notification permission on Android for reminders, and grant Usage Access separately if you want distraction coaching.
+
+### Focus and distraction coaching
+
+Use **Do this now** to see one recommended action and start a focus session. Pause, take a break, resume or complete the session from the home screen. Completing a session records elapsed focus time and refreshes the recommendation. **Next commitment** and **Pressing issues** surface upcoming work, and the **Today** and **This week** sections expand for more detail.
+
+In **Focus & Distraction Coaching**, set a weekly focus goal and opt into progressive intervention. Start with app rules for sites or apps that reliably distract you. Windows can classify browser activity from the foreground window title locally and discards titles from activity records. Android Usage Access reports app-level activity. Use focus rules or a timed break for legitimate use when the platform cannot distinguish the content.
+
+Interventions escalate from a notification to a direct warning and then speech if **Speak reminders** is enabled. Final-stage restriction is optional. Windows can minimize the foreground app. Android may suppress a home-screen launch from the background. Android also batches alarms based on battery state and system policy, so background intervention and overrun reminders can arrive after their requested time.
+
 ### Choose speech transcription
 
 - Windows defaults to Windows SAPI. The Voice tab also supports a local Whisper CLI executable and model. Use a multilingual model with language **auto** for mixed-language speech.

@@ -610,6 +610,28 @@ object EntityDialogs {
         addLabeled("Distraction alert threshold (min/hour)", distractionAlertMin)
         container.addView(proactive)
 
+        // Focus & distraction coaching
+        container.addView(UiStyle.heading(activity, "Focus & Distraction Coaching", 15f))
+        val weeklyGoal = numField(d.weeklyFocusGoalMinutes)
+        val interventions = UiStyle.checkBox(activity, "Enable progressive anti-doomscrolling interventions", d.distractionInterventionsEnabled)
+        val stage1 = numField(d.distractionStage1Minutes)
+        val stage2 = numField(d.distractionStage2Minutes)
+        val stage3 = numField(d.distractionStage3Minutes)
+        val stage4 = numField(d.distractionStage4Minutes)
+        val restriction = UiStyle.checkBox(activity, "Optional focus restriction at the final stage (returns to home screen on Android / minimizes distracting window on Windows)", d.distractionRestrictionEnabled)
+        val allowEdu = UiStyle.checkBox(activity, "Do not flag educational or reference use", d.allowEducationalContent)
+        val allowComms = UiStyle.checkBox(activity, "Do not flag essential communication", d.allowEssentialCommunication)
+        addLabeled("Weekly focus goal (minutes)", weeklyGoal)
+        container.addView(interventions)
+        addLabeled("Stage 1 reminder after (minutes)", stage1)
+        addLabeled("Stage 2 direct warning after (minutes)", stage2)
+        addLabeled("Stage 3 spoken intervention after (minutes)", stage3)
+        addLabeled("Stage 4 final intervention after (minutes)", stage4)
+        container.addView(restriction)
+        container.addView(allowEdu)
+        container.addView(allowComms)
+        container.addView(UiStyle.muted(activity, "Only app labels and focus/neutral/distraction categories are stored. Intentional breaks and planned recreation are respected. Interventions are progressive and never use OS security bypasses."))
+
         // Briefings
         container.addView(UiStyle.heading(activity, "Briefings", 15f))
         val morningCheck = CheckBox(activity).apply { text = "Morning briefing"; isChecked = s.morningBriefingEnabled }
@@ -651,7 +673,7 @@ object EntityDialogs {
                     speakingRate = rateBar.progress - 10
                     volume = volBar.progress
                 }
-                speech.speak("Hello, this is Aegis. Offline voice output is working.", preview, userInitiated = true)
+                speech.speak("Hello, this is Aegis. Voice output is working.", preview, userInitiated = true, secrets = sec)
             })
             addView(UiStyle.spacer(activity, 8))
             addView(UiStyle.secondaryButton(activity, if (app.quickVoiceEnabled) "Disable quick notif" else "Enable quick notif") {
@@ -662,12 +684,19 @@ object EntityDialogs {
 
         // AI & Google
         container.addView(UiStyle.heading(activity, "Optional AI & Google Calendar", 15f))
-        val llmEnabled = CheckBox(activity).apply { text = "Enable optional OpenAI-compatible AI"; isChecked = d.llmEnabled }
-        val llmBaseUrl = UiStyle.textField(activity, "http://192.168.1.10:11434/v1", d.llmBaseUrl)
+        val llmEnabled = CheckBox(activity).apply { text = "Enable optional OpenAI-compatible AI"; isChecked = d.llmEnabled; setTextColor(UiStyle.TEXT) }
+        val llmBaseUrl = UiStyle.textField(activity, "https://api.groq.com/openai/v1", d.llmBaseUrl)
         val llmModel = UiStyle.textField(activity, "Model identifier", d.llmModel)
         val llmKey = UiStyle.textField(activity, "API key (blank for local servers)", sec.llmApiKey).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
+        val ttsEnabled = UiStyle.checkBox(activity, "Use Groq cloud text-to-speech (falls back to offline voice)", d.useCloudTts)
+        val ttsUrl = UiStyle.textField(activity, "Cloud voice endpoint", d.ttsBaseUrl)
+        val ttsModel = UiStyle.textField(activity, "Cloud voice model", d.ttsModel)
+        val ttsVoice = UiStyle.textField(activity, "Cloud voice name (for example troy)", d.ttsVoice)
+        val fallbackEnabled = UiStyle.checkBox(activity, "Fall back to local Ollama when primary is unavailable", d.llmFallbackEnabled)
+        val fallbackUrl = UiStyle.textField(activity, "Local fallback URL (localhost only)", d.llmFallbackBaseUrl)
+        val fallbackModel = UiStyle.textField(activity, "Installed local fallback model", d.llmFallbackModel)
         val minimal = CheckBox(activity).apply { text = "Minimal context"; isChecked = d.llmMinimalContext }
         val shareTasks = CheckBox(activity).apply { text = "Share task details"; isChecked = d.llmShareTasks }
         val shareCalendar = CheckBox(activity).apply { text = "Share calendar events"; isChecked = d.llmShareCalendar }
@@ -701,6 +730,18 @@ object EntityDialogs {
         val autoGoogleCheck = CheckBox(activity).apply { text = "Auto-sync Google Calendar in background"; isChecked = d.autoGoogleSyncEnabled }
         val googleInterval = numField(d.googleSyncIntervalMinutes)
         container.addView(llmEnabled)
+        container.addView(UiStyle.secondaryButton(activity, "Apply Groq defaults") {
+            val preview = d.copy()
+            Onboarding.applyGroqDefaults(preview, enableTranscription = true)
+            llmEnabled.isChecked = preview.llmEnabled
+            llmBaseUrl.setText(preview.llmBaseUrl)
+            llmModel.setText(preview.llmModel)
+            ttsUrl.setText(preview.ttsBaseUrl)
+            ttsModel.setText(preview.ttsModel)
+            ttsVoice.setText(preview.ttsVoice)
+            fallbackUrl.setText(preview.llmFallbackBaseUrl)
+            fallbackModel.setText(preview.llmFallbackModel)
+        })
         container.addView(UiStyle.secondaryButton(activity, "Choose provider preset") {
             val names = AiAssistance.presets.keys.toTypedArray()
             AlertDialog.Builder(activity).setTitle("AI provider preset").setItems(names) { _, index ->
@@ -711,7 +752,48 @@ object EntityDialogs {
         addLabeled("Base URL", llmBaseUrl)
         addLabeled("LLM Model", llmModel)
         addLabeled("LLM API key (encrypted in Keystore)", llmKey)
+        container.addView(ttsEnabled)
+        addLabeled("Cloud voice endpoint", ttsUrl)
+        addLabeled("Cloud voice model", ttsModel)
+        addLabeled("Cloud voice name", ttsVoice)
+        container.addView(fallbackEnabled)
+        addLabeled("Local fallback URL (localhost only)", fallbackUrl)
+        addLabeled("Local fallback model", fallbackModel)
         val verification = UiStyle.muted(activity, "")
+        container.addView(UiStyle.row(activity).apply {
+            addView(UiStyle.secondaryButton(activity, "Check installed Ollama models") {
+                val url = fallbackUrl.text.toString().trim()
+                verification.text = "Checking local Ollama models…"
+                Thread {
+                    val result = runCatching { OllamaDiscovery.discoverModels(url) }
+                    activity.runOnUiThread {
+                        if (activity.isDestroyed || !verification.isAttachedToWindow) return@runOnUiThread
+                        result.onSuccess { models ->
+                            if (models.isEmpty()) verification.text = "Ollama is running but no models are installed. Aegis never downloads models."
+                            else {
+                                verification.text = "Installed Ollama models: " + models.joinToString(", ")
+                                AlertDialog.Builder(activity).setTitle("Installed Ollama models (nothing is downloaded)")
+                                    .setItems(models.toTypedArray()) { _, index -> fallbackModel.setText(models[index]) }.show()
+                            }
+                        }.onFailure { verification.text = it.message ?: "Could not reach Ollama on this device." }
+                    }
+                }.start()
+            })
+            addView(UiStyle.spacer(activity, 6))
+            addView(UiStyle.secondaryButton(activity, "Test cloud voice") {
+                val settings = draftForCloudTest(d, llmBaseUrl, ttsUrl, ttsModel, ttsVoice, ttsEnabled.isChecked)
+                val testSecrets = LocalSecrets().apply { llmApiKey = llmKey.text.toString().trim() }
+                verification.text = "Testing cloud voice…"
+                Thread {
+                    val result = runCatching { GroqSpeech.synthesize(settings, testSecrets, "Hello, this is Aegis.") }
+                    activity.runOnUiThread {
+                        if (activity.isDestroyed || !verification.isAttachedToWindow) return@runOnUiThread
+                        result.onSuccess { verification.text = "Cloud voice synthesized ${it.size} bytes of WAV audio." }
+                            .onFailure { verification.text = it.message ?: "Cloud voice test failed." }
+                    }
+                }.start()
+            })
+        })
         fun checkAiEndpoint(discover: Boolean) {
             val url = llmBaseUrl.text.toString().trim()
             val model = llmModel.text.toString().trim()
@@ -941,6 +1023,15 @@ object EntityDialogs {
                         shared.updatedAt = TimeUtil.now()
 
                         val dev = store.device
+                        dev.weeklyFocusGoalMinutes = (weeklyGoal.text.toString().toIntOrNull() ?: d.weeklyFocusGoalMinutes).coerceIn(30, 10080)
+                        dev.distractionInterventionsEnabled = interventions.isChecked
+                        dev.distractionStage1Minutes = (stage1.text.toString().toIntOrNull() ?: d.distractionStage1Minutes).coerceAtLeast(1)
+                        dev.distractionStage2Minutes = (stage2.text.toString().toIntOrNull() ?: d.distractionStage2Minutes).coerceAtLeast(dev.distractionStage1Minutes + 1)
+                        dev.distractionStage3Minutes = (stage3.text.toString().toIntOrNull() ?: d.distractionStage3Minutes).coerceAtLeast(dev.distractionStage2Minutes + 1)
+                        dev.distractionStage4Minutes = (stage4.text.toString().toIntOrNull() ?: d.distractionStage4Minutes).coerceAtLeast(dev.distractionStage3Minutes + 1)
+                        dev.distractionRestrictionEnabled = restriction.isChecked
+                        dev.allowEducationalContent = allowEdu.isChecked
+                        dev.allowEssentialCommunication = allowComms.isChecked
                         dev.deviceName = deviceName.text.toString().trim().ifEmpty { dev.deviceName }
                         dev.voiceName = if (voiceSpinner.selectedItemPosition == 0) "" else voiceSpinner.selectedItem.toString()
                         dev.communicationStyle = styleSpinner.selectedItem.toString()
@@ -963,6 +1054,17 @@ object EntityDialogs {
                         dev.llmShareProjects = shareProjects.isChecked
                         dev.llmNativeTools = nativeTools.isChecked
                         dev.llmStreaming = streamAi.isChecked
+                        dev.useCloudTts = ttsEnabled.isChecked
+                        dev.ttsBaseUrl = ttsUrl.text.toString().trim()
+                        dev.ttsModel = ttsModel.text.toString().trim()
+                        dev.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "troy" }
+                        dev.llmFallbackEnabled = fallbackEnabled.isChecked
+                        dev.llmFallbackBaseUrl = fallbackUrl.text.toString().trim()
+                        dev.llmFallbackModel = fallbackModel.text.toString().trim()
+                        if (dev.llmFallbackEnabled && !AiProviders.isLoopbackUrl(dev.llmFallbackBaseUrl))
+                            throw IllegalArgumentException("Local fallback must use localhost, 127.0.0.1 or ::1.")
+                        if (dev.useCloudTts && (!GroqSpeech.isEndpoint(dev.ttsBaseUrl) || dev.ttsModel.isBlank()))
+                            throw IllegalArgumentException("Enter a valid cloud voice endpoint and model.")
                         readTranscription(dev)
                         dev.councilUseLlm = councilLlm.isChecked
                         dev.googleClientId = googleClientId.text.toString().trim()
@@ -992,5 +1094,230 @@ object EntityDialogs {
             }
             .setOnDismissListener { micTest?.stop(); micTest = null }
             .show()
+    }
+
+    /**
+     * First-run setup: Groq key and defaults, provider tests, optional local Ollama fallback.
+     * Every network action is explicit; nothing is downloaded and no paid service is enabled automatically.
+     */
+    fun showOnboardingDialog(
+        activity: Activity,
+        app: AegisApp,
+        speech: AndroidSpeechService,
+        onDone: () -> Unit,
+    ) {
+        val (device, secrets) = app.withState { store -> store.device.copy() to LocalSecrets().apply {
+            llmApiKey = store.secrets.llmApiKey
+            transcriptionApiKey = store.secrets.transcriptionApiKey
+        } }
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(activity.dp(18), activity.dp(8), activity.dp(18), activity.dp(12))
+        }
+        container.addView(UiStyle.heading(activity, "Welcome to Aegis", 18f))
+        container.addView(UiStyle.body(activity,
+            "Your data stays on this device unless you choose to sync. Groq gives natural conversation, voice input and optional voice output; Ollama is an optional local fallback on this device. Everything still works offline for tasks, planning and briefings.",
+            UiStyle.MUTED, 12.5f))
+        container.addView(UiStyle.spacer(activity, 0, 8))
+
+        container.addView(UiStyle.heading(activity, "Groq (recommended primary)", 15f))
+        val apiKey = UiStyle.textField(activity, "Groq API key", secrets.llmApiKey).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val baseUrl = UiStyle.textField(activity, "Base URL", device.llmBaseUrl.ifBlank { AiProviders.GROQ_BASE_URL })
+        val reasoningModel = UiStyle.textField(activity, "Reasoning model", device.llmModel.ifBlank { AiProviders.GROQ_REASONING_MODEL })
+        val transcriptionModel = UiStyle.textField(activity, "Speech recognition model", device.transcriptionModel.ifBlank { AiProviders.GROQ_STT_MODEL })
+        val ttsModel = UiStyle.textField(activity, "Cloud voice model", device.ttsModel.ifBlank { AiProviders.GROQ_TTS_MODEL })
+        val ttsVoice = UiStyle.textField(activity, "Cloud voice (for example troy)", device.ttsVoice.ifBlank { "troy" })
+        val shareAudio = UiStyle.checkBox(activity, "Send microphone recordings to Groq Whisper for transcription", device.transcriptionEnabled)
+        val shareVoice = UiStyle.checkBox(activity, "Send voice transcripts to the reasoning provider", device.llmShareVoiceTranscript)
+        val useCloudTts = UiStyle.checkBox(activity, "Use Groq cloud voice when available (falls back to offline voice)", device.useCloudTts)
+        container.addView(UiStyle.secondaryButton(activity, "Apply Groq defaults") {
+            val defaults = device.copy()
+            Onboarding.applyGroqDefaults(defaults, enableTranscription = true)
+            baseUrl.setText(defaults.llmBaseUrl)
+            reasoningModel.setText(defaults.llmModel)
+            transcriptionModel.setText(defaults.transcriptionModel)
+            ttsModel.setText(defaults.ttsModel)
+            ttsVoice.setText(defaults.ttsVoice)
+        })
+        fun labeled(label: String, view: android.view.View) {
+            container.addView(UiStyle.muted(activity, label, 11.5f))
+            container.addView(view)
+        }
+        labeled("Groq API key (stored encrypted on this device)", apiKey)
+        labeled("Conversation base URL", baseUrl)
+        labeled("Reasoning model", reasoningModel)
+        labeled("Speech-to-text model", transcriptionModel)
+        labeled("Text-to-speech model", ttsModel)
+        labeled("Cloud voice name", ttsVoice)
+        container.addView(shareAudio)
+        container.addView(shareVoice)
+        container.addView(useCloudTts)
+        val status = UiStyle.muted(activity, "Tests are optional; nothing is sent until you tap a test button.", 11.5f)
+        container.addView(status)
+
+        fun draftDevice(): DeviceSettings = device.copy().apply {
+            llmBaseUrl = baseUrl.text.toString().trim().ifBlank { AiProviders.GROQ_BASE_URL }
+            llmModel = reasoningModel.text.toString().trim().ifBlank { AiProviders.GROQ_REASONING_MODEL }
+            llmEnabled = true
+            transcriptionUrl = AiProviders.GROQ_STT_URL
+            this.transcriptionModel = transcriptionModel.text.toString().trim().ifBlank { AiProviders.GROQ_STT_MODEL }
+            transcriptionReuseGroqKey = true
+            transcriptionEnabled = shareAudio.isChecked
+            llmShareVoiceTranscript = shareVoice.isChecked
+            ttsBaseUrl = AiProviders.GROQ_TTS_URL
+            this.ttsModel = ttsModel.text.toString().trim().ifBlank { AiProviders.GROQ_TTS_MODEL }
+            this.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "troy" }
+            this.useCloudTts = useCloudTts.isChecked
+        }
+        fun draftSecrets(): LocalSecrets = LocalSecrets().apply {
+            llmApiKey = apiKey.text.toString().trim()
+        }
+        fun runTest(label: String, action: (DeviceSettings, LocalSecrets) -> String) {
+            val settings = draftDevice()
+            val sec = draftSecrets()
+            status.text = "Testing $label…"
+            Thread {
+                val result = runCatching { action(settings, sec) }
+                activity.runOnUiThread {
+                    if (activity.isDestroyed || !status.isAttachedToWindow) return@runOnUiThread
+                    status.text = result.fold({ "✓ $label: $it" }, { "✗ $label: ${it.message ?: "failed"}" })
+                }
+            }.start()
+        }
+        container.addView(UiStyle.row(activity).apply {
+            addView(UiStyle.secondaryButton(activity, "Test reasoning") {
+                runTest("Reasoning") { settings, sec ->
+                    val client = LlmClient(settings.llmBaseUrl, settings.llmModel, sec.llmApiKey)
+                    client.testConnection()
+                    "model replied"
+                }
+            })
+            addView(UiStyle.spacer(activity, 6))
+            addView(UiStyle.secondaryButton(activity, "Test speech recognition") {
+                runTest("Speech recognition") { settings, sec ->
+                    val key = Transcription.resolveKey(settings, sec)
+                    check(settings.transcriptionReuseGroqKey || key.isNotBlank()) { "Enter a Groq API key first." }
+                    settings.transcriptionEnabled = true
+                    Transcription.send(settings, key, Transcription.wav(ByteArray(9600)))
+                    "endpoint accepted test audio"
+                }
+            })
+            addView(UiStyle.spacer(activity, 6))
+            addView(UiStyle.secondaryButton(activity, "Test cloud voice") {
+                runTest("Cloud voice") { settings, sec ->
+                    val audio = GroqSpeech.synthesize(settings, sec, "Hello, this is Aegis.")
+                    "${audio.size} bytes synthesized"
+                }
+            })
+        })
+
+        container.addView(UiStyle.spacer(activity, 0, 10))
+        container.addView(UiStyle.heading(activity, "Optional local fallback (Ollama)", 15f))
+        val fallbackEnabled = UiStyle.checkBox(activity, "Use local Ollama when Groq is unavailable or over quota", device.llmFallbackEnabled)
+        val fallbackUrl = UiStyle.textField(activity, "Ollama URL", device.llmFallbackBaseUrl.ifBlank { AiProviders.OLLAMA_BASE_URL })
+        val fallbackModel = UiStyle.textField(activity, "Installed Ollama model", device.llmFallbackModel.ifBlank { AiProviders.OLLAMA_RECOMMENDED_MODEL })
+        container.addView(fallbackEnabled)
+        labeled("Local Ollama URL (localhost only)", fallbackUrl)
+        labeled("Local fallback model", fallbackModel)
+        val ollamaStatus = UiStyle.muted(activity,
+            "Recommended on an i5 / 16 GB / RTX 3050 6 GB laptop: qwen3:4b. Aegis only detects models you already installed; it never downloads one. Run 'ollama pull qwen3:4b' yourself if you want it.", 11.5f)
+        container.addView(UiStyle.secondaryButton(activity, "Check installed Ollama models") {
+            val url = fallbackUrl.text.toString().trim()
+            ollamaStatus.text = "Checking installed Ollama models…"
+            Thread {
+                val result = runCatching { OllamaDiscovery.discoverModels(url) }
+                activity.runOnUiThread {
+                    if (activity.isDestroyed || !ollamaStatus.isAttachedToWindow) return@runOnUiThread
+                    result.onSuccess { models ->
+                        if (models.isEmpty()) {
+                            ollamaStatus.text = "Ollama is running but no models are installed. Aegis will not download any."
+                        } else {
+                            ollamaStatus.text = "Installed models: " + models.joinToString(", ")
+                            if (models.none { it.equals(fallbackModel.text.toString().trim(), true) })
+                                fallbackModel.setText(models.first())
+                        }
+                    }.onFailure { ollamaStatus.text = it.message ?: "Ollama was not reachable on this device." }
+                }
+            }.start()
+        })
+        container.addView(ollamaStatus)
+        container.addView(UiStyle.muted(activity,
+            "Google Calendar, device sync, notification permission and distraction monitoring are optional and can be configured later in Settings. The microphone always requires an explicit tap.", 11.5f))
+
+        AlertDialog.Builder(activity)
+            .setTitle("Aegis setup")
+            .setView(ScrollView(activity).apply { addView(container) })
+            .setNegativeButton("Skip for now") { _, _ ->
+                saveOnboarding(activity, app, device, null, complete = true)
+                onDone()
+            }
+            .setPositiveButton("Save & finish") { _, _ ->
+                val updated = draftDevice().apply {
+                    llmFallbackEnabled = fallbackEnabled.isChecked
+                    llmFallbackBaseUrl = fallbackUrl.text.toString().trim().ifBlank { AiProviders.OLLAMA_BASE_URL }
+                    llmFallbackModel = fallbackModel.text.toString().trim().ifBlank { AiProviders.OLLAMA_RECOMMENDED_MODEL }
+                    if (!LlmClient.isValidEndpoint(llmBaseUrl) || llmModel.isBlank()) llmEnabled = false
+                }
+                val sec = draftSecrets()
+                saveOnboarding(activity, app, device, Pair(updated, sec), complete = true)
+                onDone()
+            }
+            .show()
+    }
+
+    private fun draftForCloudTest(
+        base: DeviceSettings,
+        llmBaseUrl: EditText,
+        ttsUrl: EditText,
+        ttsModel: EditText,
+        ttsVoice: EditText,
+        useCloudTts: Boolean,
+    ): DeviceSettings = base.copy().apply {
+        this.llmBaseUrl = llmBaseUrl.text.toString().trim()
+        ttsBaseUrl = ttsUrl.text.toString().trim()
+        this.ttsModel = ttsModel.text.toString().trim()
+        this.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "troy" }
+        this.useCloudTts = useCloudTts
+    }
+
+    private fun saveOnboarding(
+        activity: Activity,
+        app: AegisApp,
+        original: DeviceSettings,
+        update: Pair<DeviceSettings, LocalSecrets>?,
+        complete: Boolean,
+    ) {
+        app.withState { store ->
+            val dev = store.device
+            if (update != null) {
+                val updated = update.first
+                dev.llmBaseUrl = updated.llmBaseUrl
+                dev.llmModel = updated.llmModel
+                dev.llmEnabled = updated.llmEnabled
+                dev.llmShareVoiceTranscript = updated.llmShareVoiceTranscript
+                dev.transcriptionUrl = updated.transcriptionUrl
+                dev.transcriptionModel = updated.transcriptionModel
+                dev.transcriptionReuseGroqKey = updated.transcriptionReuseGroqKey
+                dev.transcriptionEnabled = updated.transcriptionEnabled
+                dev.ttsBaseUrl = updated.ttsBaseUrl
+                dev.ttsModel = updated.ttsModel
+                dev.ttsVoice = updated.ttsVoice
+                dev.useCloudTts = updated.useCloudTts
+                dev.llmFallbackEnabled = updated.llmFallbackEnabled
+                dev.llmFallbackBaseUrl = updated.llmFallbackBaseUrl
+                dev.llmFallbackModel = updated.llmFallbackModel
+                val key = update.second.llmApiKey.trim()
+                if (key.isNotBlank()) {
+                    store.secrets.llmApiKey = key
+                }
+                store.saveSecrets()
+            }
+            if (complete) Onboarding.complete(dev)
+            dev.normalize()
+            store.saveDevice()
+        }
+        app.rescheduleAll()
     }
 }

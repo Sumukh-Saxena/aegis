@@ -260,7 +260,26 @@ object ActivityCheckScheduler {
 
     fun schedule(context: Context) {
         val app = AegisApp.get(context)
-        val enabled = app.withState { it.device.activityEnabled || it.state.settings.proactiveReminders }
+        val now = TimeUtil.now()
+        val triggerAt = app.withState { store ->
+            val device = store.device
+            val periodic = device.activityEnabled || store.state.settings.proactiveReminders
+            val interval = if (device.activityEnabled && device.distractionInterventionsEnabled)
+                minOf(INTERVAL_MS, device.distractionStage1Minutes * 60000L) else INTERVAL_MS
+            val focusDeadline = when {
+                device.focusState == "break" -> device.breakUntil
+                device.focusState == "active" && device.focusOverrunAlertMinutes == 0 ->
+                    now + (FocusCoach.clampFocusMinutes(device.focusPlannedMinutes) * 60000L -
+                        FocusCoach.elapsedMs(device, now)).coerceAtLeast(0L) + 1L
+                else -> 0L
+            }
+            when {
+                focusDeadline > 0L && periodic -> minOf(now + interval, focusDeadline)
+                focusDeadline > 0L -> focusDeadline
+                periodic -> now + interval
+                else -> 0L
+            }
+        }
         val intent = Intent(context, ActivityCheckReceiver::class.java)
         val pending = PendingIntent.getBroadcast(
             context,
@@ -269,11 +288,10 @@ object ActivityCheckScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val alarms = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        if (!enabled) {
+        if (triggerAt == 0L) {
             alarms.cancel(pending)
             return
         }
-        val triggerAt = System.currentTimeMillis() + INTERVAL_MS
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pending)
         } else {
@@ -361,28 +379,43 @@ class ActivityCheckReceiver : BroadcastReceiver() {
         val pending = goAsync()
         val app = AegisApp.get(context)
         val now = TimeUtil.now()
-        val local = TimeUtil.millsToLocal(now)
-        val hourStart = TimeUtil.dateTimeToMillis(local.withMinute(0).withSecond(0).withNano(0))
+        val hourStart = TimeUtil.dateTimeToMillis(TimeUtil.millsToLocal(now).withMinute(0).withSecond(0).withNano(0))
         var distractionAlert: String? = null
+        var restoreHome = false
+        var speakDistraction = false
         var proactiveAlert: Pair<String, String>? = null
+        var focusAlert: String? = null
         val device: DeviceSettings = app.withState { store ->
-            val dev = store.device.copy()
+            var deviceDirty = false
             if (RecurrenceEngine.materialize(store.state, now, 7) > 0) store.saveState()
             if (StateQuery.pruneOldActivities(store.state, now) > 0) store.saveState()
+            if (FocusCoach.autoResumeIfBreakEnded(store.device, now)) deviceDirty = true
+            val overrun = FocusCoach.overrunCheck(store.state, store.device, now)
+            if (overrun != null) {
+                focusAlert = overrun.detail
+                deviceDirty = true
+            }
             if (store.device.activityEnabled) {
                 val created = ActivityAndroid.sample(context, store, now)
                 if (created >= 0) {
                     store.saveState()
                     store.saveDevice()
-                    val threshold = store.state.settings.distractionAlertMinutes
-                    val distracted = ActivityAndroid.currentHourDistractionMinutes(store, now)
-                    if (threshold > 0 && distracted >= threshold && app.lastDistractionAlertHour != hourStart) {
-                        val topApp = ActivityAndroid.topHourDistractionApp(store, now)
-                        distractionAlert = if (topApp != null)
-                            "About $distracted minutes in distraction-classified apps this hour (mostly $topApp). Consider switching back to your priority."
-                        else
-                            "About $distracted minutes in distraction-classified apps this hour. Consider taking a reset."
-                        app.lastDistractionAlertHour = hourStart
+                    val foreground = ActivityAndroid.currentForegroundApp(context, now)
+                    if (foreground.isNotBlank()) {
+                        val baseCategory = ActivityClassifier.classify(foreground, store.state.settings.activityRules)
+                        val minutes = ActivityAndroid.currentHourDistractionMinutesForApp(store, now, foreground)
+                        val intervention = DistractionPolicy.evaluate(
+                            store.state, store.device, now, foreground, "", baseCategory, minutes,
+                        )
+                        if (intervention.shouldAlert) {
+                            distractionAlert = intervention.message
+                            restoreHome = intervention.applyRestriction
+                            speakDistraction = intervention.stage >= 3
+                            deviceDirty = true
+                        } else if (store.device.distractionStage != 0 && ActivityAndroid.currentHourDistractionMinutesForApp(store, now, store.device.lastDistractionApp) == 0) {
+                            store.device.distractionStage = 0
+                            deviceDirty = true
+                        }
                     }
                 }
             }
@@ -396,20 +429,39 @@ class ActivityCheckReceiver : BroadcastReceiver() {
                     }
                 }
             }
-            dev
+            if (deviceDirty) {
+                store.device.normalize()
+                store.saveDevice()
+            }
+            store.device.copy()
         }
         ActivityCheckScheduler.schedule(context)
+        if (restoreHome) {
+            try {
+                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(home)
+            } catch (exception: Exception) { }
+        }
+        val spokenAlerts = mutableListOf<String>()
         if (distractionAlert != null) {
             NotificationHelper.showDistractionAlert(context, distractionAlert!!)
-            speakInBackground(context, device, distractionAlert!!, pending::finish)
-            return
+            if (speakDistraction) spokenAlerts.add(distractionAlert!!)
+        }
+        if (focusAlert != null) {
+            NotificationHelper.showProactiveAlert(context, "Focus overrun", focusAlert!!)
+            spokenAlerts.add(focusAlert!!)
         }
         if (proactiveAlert != null) {
             NotificationHelper.showProactiveAlert(context, proactiveAlert!!.first, proactiveAlert!!.second)
         }
         val secretarySignals = app.withState { store -> SecretaryEngine.scan(store.state, now, null) }
         app.dispatchSecretaryNotifications(secretarySignals, now)
-        pending.finish()
+        if (spokenAlerts.isNotEmpty() && device.speakReminders) {
+            speakInBackground(context, device, spokenAlerts.joinToString(" "), pending::finish)
+        } else {
+            pending.finish()
+        }
     }
 }
 
@@ -484,9 +536,15 @@ private fun speakInBackground(
     handler.postDelayed({ finish() }, 25000)
     // Give TTS a short moment to bind asynchronously before speaking.
     service = AndroidSpeechService(context.applicationContext)
+    val secrets = AegisApp.get(context).withState { store ->
+        LocalSecrets().apply {
+            llmApiKey = store.secrets.llmApiKey
+            transcriptionApiKey = store.secrets.transcriptionApiKey
+        }
+    }
     handler.postDelayed({
         if (!completed.get()) {
-            service?.speak(message, device, userInitiated = false, onDone = finish)
+            service?.speak(message, device, userInitiated = false, onDone = finish, secrets = secrets)
         }
     }, 1200)
 }

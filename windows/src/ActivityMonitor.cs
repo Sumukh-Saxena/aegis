@@ -39,12 +39,50 @@ namespace Aegis.Windows
         [DllImport("user32.dll")]
         private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        /// <summary>Optional gentle focus restriction: minimizes the foreground window only if it is the expected distracting app.</summary>
+        public bool MinimizeForegroundApp(string expectedProcessName)
+        {
+            if (String.IsNullOrWhiteSpace(expectedProcessName)) return false;
+            try
+            {
+                IntPtr handle = GetForegroundWindow();
+                if (handle == IntPtr.Zero) return false;
+                uint processId;
+                GetWindowThreadProcessId(handle, out processId);
+                if (processId == 0) return false;
+                using (Process process = Process.GetProcessById((int)processId))
+                {
+                    if (!String.Equals(process.ProcessName, expectedProcessName, StringComparison.OrdinalIgnoreCase)) return false;
+                }
+                return ShowWindow(handle, 6); // SW_MINIMIZE
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         /// <summary>Short description of the last sample, for the status bar / Activity tab. Contains no window titles.</summary>
         public string LastSampleSummary { get; private set; }
+
+        /// <summary>Transient foreground app label from the most recent sample; never persisted or shown in history.</summary>
+        public string CurrentApp { get; private set; }
+
+        /// <summary>Transient foreground category (focus, neutral or distraction) from the most recent sample.</summary>
+        public string CurrentCategory { get; private set; }
+
+        /// <summary>Transient classification text from the most recent sample; never stored anywhere.</summary>
+        public string CurrentContext { get; private set; }
 
         public ActivitySampler()
         {
             LastSampleSummary = "No sample yet.";
+            CurrentApp = "";
+            CurrentCategory = "neutral";
+            CurrentContext = "";
         }
 
         public void ResetCredit()
@@ -62,6 +100,9 @@ namespace Aegis.Windows
             int interval = Math.Max(15, Math.Min(300, device.ActivitySampleSeconds));
             if (device.LastActivitySampleAt > 0 && now - device.LastActivitySampleAt < interval * 1000L) return false;
             device.LastActivitySampleAt = now;
+            CurrentApp = "";
+            CurrentCategory = "neutral";
+            CurrentContext = "";
 
             string processName;
             string windowTitle;
@@ -80,6 +121,9 @@ namespace Aegis.Windows
             }
 
             string category = ActivityClassifier.Classify(processName + " " + windowTitle, state.Settings.ActivityRules);
+            CurrentApp = processName;
+            CurrentCategory = category;
+            CurrentContext = processName + " " + windowTitle;
             string key = processName.ToLowerInvariant() + "|" + category;
             int credit;
             _creditSeconds.TryGetValue(key, out credit);

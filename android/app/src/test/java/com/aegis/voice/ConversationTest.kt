@@ -96,6 +96,14 @@ class ConversationTest {
                 exchange.close()
             }
         }
+        server.createContext("/local/chat/completions") { exchange ->
+            val authorization = exchange.requestHeaders.getFirst("Authorization")
+            exchange.requestBody.use { it.readBytes() }
+            val reply = if (authorization.isNullOrEmpty()) "Local reply" else "Unexpected API key"
+            val response = """{"choices":[{"message":{"content":"$reply"}}]}""".toByteArray()
+            exchange.sendResponseHeaders(200, response.size.toLong())
+            exchange.responseBody.use { it.write(response) }
+        }
         val waiting = CountDownLatch(1)
         server.createContext("/slow/chat/completions") { exchange ->
             waiting.await()
@@ -109,6 +117,23 @@ class ConversationTest {
             client.testConnection()
             assertTrue(runCatching { client.testConnection() }.exceptionOrNull()?.message.orEmpty().contains("quota"))
             assertTrue(runCatching { client.testConnection() }.exceptionOrNull()?.message.orEmpty().contains("rate limited"))
+            assertEquals(2, calls.get())
+            val settings = DeviceSettings().apply {
+                llmBaseUrl = endpoint + "/v1"
+                llmModel = "mock/model"
+                llmFallbackEnabled = true
+                llmFallbackBaseUrl = endpoint + "/local"
+                llmFallbackModel = "mock/local"
+                llmStreaming = false
+            }
+            val routed = AiRouter.converse(newState(), settings, LocalSecrets().apply { llmApiKey = "mock-key" },
+                "What should I do?", emptyList(), { true }) {}
+            assertEquals("Local reply", routed.text)
+            assertTrue(routed.usedFallback)
+            val localOnly = AiRouter.converse(newState(), settings, LocalSecrets(),
+                "What should I do?", emptyList(), { false }) {}
+            assertEquals("Local reply", localOnly.text)
+            assertTrue(localOnly.usedFallback)
             assertEquals(2, calls.get())
             val slow = LlmClient(endpoint + "/slow", "mock/model", "").apply { timeoutMs = 150 }
             assertTrue(runCatching { slow.testConnection() }.exceptionOrNull()?.message.orEmpty().contains("timed out"))

@@ -36,6 +36,17 @@ namespace Aegis.Windows
         private readonly CheckBox[] _workingDays = new CheckBox[7];
         private readonly CheckBox _proactive = new CheckBox();
 
+        // Focus & distraction coaching
+        private readonly NumericUpDown _weeklyFocusGoal = new NumericUpDown();
+        private readonly CheckBox _interventionsEnabled = new CheckBox();
+        private readonly NumericUpDown _stage1 = new NumericUpDown();
+        private readonly NumericUpDown _stage2 = new NumericUpDown();
+        private readonly NumericUpDown _stage3 = new NumericUpDown();
+        private readonly NumericUpDown _stage4 = new NumericUpDown();
+        private readonly CheckBox _restrictionEnabled = new CheckBox();
+        private readonly CheckBox _allowEducational = new CheckBox();
+        private readonly CheckBox _allowCommunication = new CheckBox();
+
         // Briefings
         private readonly CheckBox _morningEnabled = new CheckBox();
         private readonly DateTimePicker _morningTime = TimePicker(8 * 60);
@@ -93,6 +104,13 @@ namespace Aegis.Windows
         private string _loadedTranscriptionUrl;
         private RemoteSpeechRecognition _transcriptionTest;
         private readonly TextBox _llmApiKey = new TextBox();
+        private readonly CheckBox _useCloudTts = new CheckBox { Text = "Use Groq cloud text-to-speech when available (falls back to Windows voice)", AutoSize = true };
+        private readonly TextBox _ttsBaseUrl = new TextBox { Width = 430 };
+        private readonly TextBox _ttsModel = new TextBox { Width = 340 };
+        private readonly TextBox _ttsVoice = new TextBox { Width = 160 };
+        private readonly CheckBox _fallbackEnabled = new CheckBox { Text = "Fall back to local Ollama when the primary provider is unavailable or over quota", AutoSize = true };
+        private readonly TextBox _fallbackBaseUrl = new TextBox { Width = 430 };
+        private readonly TextBox _fallbackModel = new TextBox { Width = 340 };
         private readonly CheckBox _councilUseLlm = new CheckBox();
         private readonly TextBox _googleClientId = new TextBox();
         private readonly TextBox _googleClientSecret = new TextBox();
@@ -133,6 +151,7 @@ namespace Aegis.Windows
             _tabs = new TabControl();
             _tabs.Dock = DockStyle.Fill;
             _tabs.TabPages.Add(BuildGeneralTab());
+            _tabs.TabPages.Add(BuildFocusTab());
             _tabs.TabPages.Add(BuildBriefingsTab());
             _tabs.TabPages.Add(BuildVoiceTab());
             _tabs.TabPages.Add(BuildAiTab());
@@ -160,6 +179,7 @@ namespace Aegis.Windows
             AcceptButton = ok;
             CancelButton = cancel;
 
+            UiTheme.Apply(this);
             LoadValues();
             FormClosed += delegate { _testSpeech.Dispose(); };
         }
@@ -327,6 +347,36 @@ namespace Aegis.Windows
             number.Width = 120;
         }
 
+        private TabPage BuildFocusTab()
+        {
+            TabPage page = NewTab("Focus & Distraction");
+            TableLayoutPanel table = NewTable();
+            PrepareNumber(_weeklyFocusGoal, 30, 10080, 30);
+            AddRow(table, "Weekly focus goal (minutes)", _weeklyFocusGoal);
+            _interventionsEnabled.Text = "Enable progressive anti-doomscrolling interventions";
+            _interventionsEnabled.AutoSize = true;
+            AddControl(table, _interventionsEnabled);
+            PrepareNumber(_stage1, 1, 240, 1);
+            PrepareNumber(_stage2, 2, 300, 1);
+            PrepareNumber(_stage3, 3, 360, 1);
+            PrepareNumber(_stage4, 4, 480, 1);
+            AddRow(table, "Stage 1 — immediate reminder after (minutes)", _stage1);
+            AddRow(table, "Stage 2 — direct warning after (minutes)", _stage2);
+            AddRow(table, "Stage 3 — spoken intervention after (minutes)", _stage3);
+            AddRow(table, "Stage 4 — final intervention after (minutes)", _stage4);
+            _restrictionEnabled.Text = "Optional focus restriction at stage 4 (gently minimizes the distracting window)";
+            _restrictionEnabled.AutoSize = true;
+            AddControl(table, _restrictionEnabled);
+            _allowEducational.Text = "Do not flag educational or reference use";
+            _allowEducational.AutoSize = true;
+            AddControl(table, _allowEducational);
+            _allowCommunication.Text = "Do not flag essential communication";
+            _allowCommunication.AutoSize = true;
+            AddControl(table, _allowCommunication);
+            AddHint(table, "Interventions apply only to apps classified as distraction and run only while activity tracking is enabled on the Activity tab. Intentional breaks, planned recreation (ask Aegis to take a break), educational use and essential communication are respected. Focus-overrun alerts tell you what later commitment is being displaced and a recommended stop time. No OS security or monitoring bypass is used.");
+            return page;
+        }
+
         private TabPage BuildBriefingsTab()
         {
             TabPage page = NewTab("Briefings");
@@ -488,6 +538,87 @@ namespace Aegis.Windows
             AddControl(table, _nativeTools);
             AddControl(table, _streamAi);
             AddHint(table, "AI receives the current message and local date. Turn off Minimal context to share selected app data. Connection tests send a fixed message using the selected model. Use HTTPS for hosted endpoints.");
+            AddControl(table, _useCloudTts);
+            AddRow(table, "Cloud voice endpoint", _ttsBaseUrl);
+            AddRow(table, "Cloud voice model", _ttsModel);
+            AddRow(table, "Cloud voice name (for example troy)", _ttsVoice);
+            AddControl(table, _fallbackEnabled);
+            AddRow(table, "Local Ollama fallback URL (localhost only)", _fallbackBaseUrl);
+            AddRow(table, "Installed local fallback model (recommended qwen3:4b)", _fallbackModel);
+            FlowLayoutPanel providerButtons = new FlowLayoutPanel { AutoSize = true };
+            Button groqDefaults = new Button { Text = "Apply Groq defaults", AutoSize = true };
+            groqDefaults.Click += delegate
+            {
+                DeviceSettings preview = new DeviceSettings();
+                Onboarding.ApplyGroqDefaults(preview, true);
+                _llmEnabled.Checked = true;
+                _llmBaseUrl.Text = preview.LlmBaseUrl;
+                _llmModel.Text = preview.LlmModel;
+                _useCloudTts.Checked = preview.UseCloudTts;
+                _ttsBaseUrl.Text = preview.TtsBaseUrl;
+                _ttsModel.Text = preview.TtsModel;
+                _ttsVoice.Text = preview.TtsVoice;
+                _fallbackEnabled.Checked = preview.LlmFallbackEnabled;
+                _fallbackBaseUrl.Text = preview.LlmFallbackBaseUrl;
+                _fallbackModel.Text = preview.LlmFallbackModel;
+                _remoteSpeech.Checked = true;
+                _transcriptionUrl.Text = preview.TranscriptionUrl;
+                _transcriptionModel.Text = preview.TranscriptionModel;
+                _reuseGroq.Checked = true;
+            };
+            Button testCloudVoice = new Button { Text = "Test cloud voice", AutoSize = true };
+            testCloudVoice.Click += delegate
+            {
+                DeviceSettings preview = new DeviceSettings();
+                preview.LlmBaseUrl = _llmBaseUrl.Text.Trim();
+                preview.UseCloudTts = _useCloudTts.Checked;
+                preview.TtsBaseUrl = _ttsBaseUrl.Text.Trim();
+                preview.TtsModel = _ttsModel.Text.Trim();
+                preview.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "troy" : _ttsVoice.Text.Trim();
+                LocalSecrets testSecrets = new LocalSecrets { LlmApiKey = _llmApiKey.Text.Trim() };
+                testCloudVoice.Enabled = false;
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    string result;
+                    try { result = "Cloud voice synthesized " + GroqSpeech.Synthesize(preview, testSecrets, "Hello, this is Aegis.").Length + " bytes of WAV audio."; }
+                    catch (Exception exception) { result = exception.Message; }
+                    try { BeginInvoke(new Action(delegate { testCloudVoice.Enabled = true; Ui.Info(this, result); })); }
+                    catch (InvalidOperationException) { }
+                });
+            };
+            Button discoverOllama = new Button { Text = "Check installed Ollama models", AutoSize = true };
+            discoverOllama.Click += delegate
+            {
+                string url = _fallbackBaseUrl.Text.Trim();
+                discoverOllama.Enabled = false;
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    string message;
+                    string[] models = null;
+                    try
+                    {
+                        models = OllamaDiscovery.DiscoverModels(url);
+                        message = models.Length == 0
+                            ? "Ollama is running but no models are installed. Aegis never downloads models."
+                            : "Installed models: " + String.Join(", ", models);
+                    }
+                    catch (Exception exception) { message = exception.Message; }
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            discoverOllama.Enabled = true;
+                            Ui.Info(this, message);
+                            if (models != null && models.Length > 0 && Array.IndexOf(models, _fallbackModel.Text.Trim()) < 0)
+                                _fallbackModel.Text = models[0];
+                        }));
+                    }
+                    catch (InvalidOperationException) { }
+                });
+            };
+            providerButtons.Controls.AddRange(new Control[] { groqDefaults, testCloudVoice, discoverOllama });
+            AddControl(table, providerButtons);
+            AddHint(table, "Groq defaults: reasoning openai/gpt-oss-120b, lightweight openai/gpt-oss-20b, speech whisper-large-v3-turbo, cloud voice canopylabs/orpheus-v1-english. The local Ollama fallback is only allowed on localhost/127.0.0.1, never receives the cloud API key, and never downloads models. On an i5 / 16 GB / RTX 3050 6 GB laptop, qwen3:4b is the recommended local model — run 'ollama pull qwen3:4b' yourself if you want it.");
             _councilUseLlm.Text = "Include the AI as one extra advisor in Council decisions";
             _councilUseLlm.AutoSize = true;
             AddControl(table, _councilUseLlm);
@@ -693,6 +824,16 @@ namespace Aegis.Windows
             _rescheduleAlerts.Value = Math.Max(1, Math.Min(50, _settings.RescheduleAlertCount));
             _proactive.Checked = _settings.ProactiveReminders;
 
+            _weeklyFocusGoal.Value = Math.Max(30, Math.Min(10080, _device.WeeklyFocusGoalMinutes));
+            _interventionsEnabled.Checked = _device.DistractionInterventionsEnabled;
+            _stage1.Value = Math.Max(1, Math.Min(240, _device.DistractionStage1Minutes));
+            _stage2.Value = Math.Max(2, Math.Min(300, _device.DistractionStage2Minutes));
+            _stage3.Value = Math.Max(3, Math.Min(360, _device.DistractionStage3Minutes));
+            _stage4.Value = Math.Max(4, Math.Min(480, _device.DistractionStage4Minutes));
+            _restrictionEnabled.Checked = _device.DistractionRestrictionEnabled;
+            _allowEducational.Checked = _device.AllowEducationalContent;
+            _allowCommunication.Checked = _device.AllowEssentialCommunication;
+
             _morningEnabled.Checked = _settings.MorningBriefingEnabled;
             _morningTime.Value = DateTime.Today.AddMinutes(Math.Max(0, Math.Min(1439, _settings.MorningBriefingMinute)));
             _eveningEnabled.Checked = _settings.EveningBriefingEnabled;
@@ -752,6 +893,13 @@ namespace Aegis.Windows
             _llmBaseUrl.Text = _device.LlmBaseUrl ?? "";
             _llmModel.Text = _device.LlmModel ?? "";
             _llmApiKey.Text = _secrets.LlmApiKey ?? "";
+            _useCloudTts.Checked = _device.UseCloudTts;
+            _ttsBaseUrl.Text = _device.TtsBaseUrl ?? "";
+            _ttsModel.Text = _device.TtsModel ?? "";
+            _ttsVoice.Text = _device.TtsVoice ?? "";
+            _fallbackEnabled.Checked = _device.LlmFallbackEnabled;
+            _fallbackBaseUrl.Text = _device.LlmFallbackBaseUrl ?? "";
+            _fallbackModel.Text = _device.LlmFallbackModel ?? "";
             _llmProvider.SelectedIndex = AiPresetIndex(_llmBaseUrl.Text);
             _llmBudget.Value = Math.Max(0, Math.Min(10000, _device.LlmDailyBudget));
             _llmMinimal.Checked = _device.LlmMinimalContext;
@@ -833,9 +981,14 @@ namespace Aegis.Windows
             temp.SpeakingRate = (int)_rate.Value;
             temp.Volume = (int)_volume.Value;
             temp.CommunicationStyle = Convert.ToString(_style.SelectedItem ?? "Direct");
+            temp.UseCloudTts = _useCloudTts.Checked;
+            temp.TtsBaseUrl = _ttsBaseUrl.Text.Trim();
+            temp.TtsModel = _ttsModel.Text.Trim();
+            temp.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "troy" : _ttsVoice.Text.Trim();
+            LocalSecrets testSecrets = new LocalSecrets { LlmApiKey = _llmApiKey.Text.Trim() };
             try
             {
-                _testSpeech.Speak("This is how Aegis will sound.", temp);
+                _testSpeech.Speak("This is how Aegis will sound.", temp, testSecrets);
             }
             catch (Exception exception)
             {
@@ -847,7 +1000,7 @@ namespace Aegis.Windows
         {
             if (_syncServerEnabled.Checked && String.IsNullOrWhiteSpace(_syncPassphrase.Text))
             {
-                _tabs.SelectedIndex = 4;
+                _tabs.SelectedIndex = 6;
                 Ui.Info(this, "Set a sync passphrase before enabling the sync server. Use the same passphrase on both devices.");
                 _syncPassphrase.Focus();
                 return false;
@@ -857,14 +1010,14 @@ namespace Aegis.Windows
                 string baseUrl = _llmBaseUrl.Text.Trim();
                 if (!LlmClient.IsValidEndpoint(baseUrl))
                 {
-                    _tabs.SelectedIndex = 3;
+                    _tabs.SelectedIndex = 4;
                     Ui.Info(this, "The AI base URL must start with http:// or https:// (for example http://localhost:11434/v1).");
                     _llmBaseUrl.Focus();
                     return false;
                 }
                 if (_llmModel.Text.Trim().Length == 0)
                 {
-                    _tabs.SelectedIndex = 3;
+                    _tabs.SelectedIndex = 4;
                     Ui.Info(this, "Enter the model name for the optional AI endpoint.");
                     _llmModel.Focus();
                     return false;
@@ -951,6 +1104,34 @@ namespace Aegis.Windows
             _device.LlmEnabled = _llmEnabled.Checked;
             _device.LlmBaseUrl = _llmBaseUrl.Text.Trim();
             _device.LlmModel = _llmModel.Text.Trim();
+            _device.UseCloudTts = _useCloudTts.Checked;
+            _device.TtsBaseUrl = _ttsBaseUrl.Text.Trim();
+            _device.TtsModel = _ttsModel.Text.Trim();
+            _device.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "troy" : _ttsVoice.Text.Trim();
+            _device.LlmFallbackEnabled = _fallbackEnabled.Checked;
+            _device.LlmFallbackBaseUrl = _fallbackBaseUrl.Text.Trim();
+            _device.LlmFallbackModel = _fallbackModel.Text.Trim();
+            _device.WeeklyFocusGoalMinutes = (int)_weeklyFocusGoal.Value;
+            _device.DistractionInterventionsEnabled = _interventionsEnabled.Checked;
+            _device.DistractionStage1Minutes = (int)_stage1.Value;
+            _device.DistractionStage2Minutes = (int)_stage2.Value;
+            _device.DistractionStage3Minutes = (int)_stage3.Value;
+            _device.DistractionStage4Minutes = (int)_stage4.Value;
+            _device.DistractionRestrictionEnabled = _restrictionEnabled.Checked;
+            _device.AllowEducationalContent = _allowEducational.Checked;
+            _device.AllowEssentialCommunication = _allowCommunication.Checked;
+            if (_device.LlmFallbackEnabled && !AiProviders.IsLoopbackUrl(_device.LlmFallbackBaseUrl))
+            {
+                _tabs.SelectedIndex = 4;
+                Ui.Info(this, "The local Ollama fallback URL must use localhost, 127.0.0.1 or ::1.");
+                return false;
+            }
+            if (_device.UseCloudTts && (!GroqSpeech.IsEndpoint(_device.TtsBaseUrl) || _device.TtsModel.Length == 0))
+            {
+                _tabs.SelectedIndex = 4;
+                Ui.Info(this, "Enter a valid cloud voice endpoint and model, or turn off cloud voice.");
+                return false;
+            }
             _device.LlmDailyBudget = (int)_llmBudget.Value;
             _device.LlmMinimalContext = _llmMinimal.Checked;
             _device.LlmShareTasks = _llmTasks.Checked;

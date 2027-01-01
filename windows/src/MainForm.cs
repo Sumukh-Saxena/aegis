@@ -31,6 +31,11 @@ namespace Aegis.Windows
 
         // Now tab
         private Label _focusLabel;
+        private Label _focusDetailLabel;
+        private Button _focusStartButton, _focusQuick15Button, _focusQuick45Button;
+        private Button _focusPauseButton, _focusResumeButton, _focusBreakButton, _focusCompleteButton, _focusCancelButton;
+        private Button _todayToggleButton, _weekToggleButton;
+        private bool _nowShowToday, _nowShowWeek;
         private TextBox _nowSummary;
         private RichTextBox _transcript;
         private TextBox _input;
@@ -91,6 +96,7 @@ namespace Aegis.Windows
             KeyPreview = false;
 
             BuildUi();
+            UiTheme.Apply(this);
             BuildTray();
             lock (_stateGate) { LoadActivityControlsLocked(); }
 
@@ -108,6 +114,21 @@ namespace Aegis.Windows
             if (_startInBackground)
             {
                 Shown += delegate { Hide(); };
+            }
+            else
+            {
+                Shown += delegate
+                {
+                    bool needsSetup;
+                    lock (_stateGate) { needsSetup = !_store.Device.OnboardingCompleted; }
+                    if (!needsSetup) return;
+                    using (OnboardingForm setup = new OnboardingForm(_store, _stateGate))
+                    {
+                        setup.ShowDialog(this);
+                    }
+                    RefreshAll();
+                    UpdateSyncServer();
+                };
             }
         }
 
@@ -260,34 +281,91 @@ namespace Aegis.Windows
             layout.Dock = DockStyle.Fill;
             layout.ColumnCount = 1;
             layout.RowCount = 5;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 200));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 158));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 190));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
 
+            Panel focusPanel = new Panel();
+            focusPanel.Dock = DockStyle.Fill;
+            focusPanel.Padding = new Padding(12, 8, 12, 6);
+            focusPanel.BackColor = UiTheme.Surface;
+            TableLayoutPanel focusLayout = new TableLayoutPanel();
+            focusLayout.Dock = DockStyle.Fill;
+            focusLayout.ColumnCount = 1;
+            focusLayout.RowCount = 3;
+            focusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            focusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            focusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
+            Label badge = new Label();
+            badge.Text = "DO THIS NOW";
+            badge.Dock = DockStyle.Fill;
+            badge.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+            badge.ForeColor = UiTheme.Primary;
+            badge.TextAlign = ContentAlignment.MiddleLeft;
             _focusLabel = new Label();
             _focusLabel.Dock = DockStyle.Fill;
-            _focusLabel.Font = new Font("Segoe UI", 12.5f, FontStyle.Bold);
-            _focusLabel.ForeColor = Color.DarkSlateBlue;
+            _focusLabel.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
+            _focusLabel.ForeColor = UiTheme.Text;
             _focusLabel.TextAlign = ContentAlignment.MiddleLeft;
             _focusLabel.AutoEllipsis = true;
             _focusLabel.Text = "What deserves attention now?";
+            _focusDetailLabel = new Label();
+            _focusDetailLabel.Dock = DockStyle.Fill;
+            _focusDetailLabel.ForeColor = UiTheme.Muted;
+            _focusDetailLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _focusDetailLabel.AutoEllipsis = true;
+            FlowLayoutPanel focusButtons = new FlowLayoutPanel();
+            focusButtons.Dock = DockStyle.Fill;
+            focusButtons.WrapContents = false;
+            focusButtons.BackColor = UiTheme.Surface;
+            _focusStartButton = MakeButton("Start focus 25", delegate { FocusButtonAction("start", 25); });
+            _focusQuick15Button = MakeButton("15 min", delegate { FocusButtonAction("start", 15); });
+            _focusQuick45Button = MakeButton("45 min", delegate { FocusButtonAction("start", 45); });
+            _focusPauseButton = MakeButton("Pause", delegate { FocusButtonAction("pause", 0); });
+            _focusResumeButton = MakeButton("Resume", delegate { FocusButtonAction("resume", 0); });
+            _focusBreakButton = MakeButton("Take 5-min break", delegate { FocusButtonAction("break", 5); });
+            _focusCompleteButton = MakeButton("Complete focus", delegate { FocusButtonAction("complete", 0); });
+            _focusCancelButton = MakeButton("Cancel", delegate { FocusButtonAction("cancel", 0); });
+            focusButtons.Controls.AddRange(new Control[] { _focusStartButton, _focusQuick15Button, _focusQuick45Button,
+                _focusPauseButton, _focusResumeButton, _focusBreakButton, _focusCompleteButton, _focusCancelButton });
+            focusLayout.Controls.Add(badge, 0, 0);
+            focusLayout.Controls.Add(_focusLabel, 0, 1);
+            focusLayout.Controls.Add(focusButtons, 0, 2);
+            focusPanel.Controls.Add(focusLayout);
+            // Detail is shown in the summary text; keep _focusDetailLabel attached for accessibility text.
+            _focusDetailLabel.Visible = false;
 
+            Panel summaryPanel = new Panel();
+            summaryPanel.Dock = DockStyle.Fill;
             _nowSummary = new TextBox();
             _nowSummary.Dock = DockStyle.Fill;
             _nowSummary.Multiline = true;
             _nowSummary.ReadOnly = true;
             _nowSummary.ScrollBars = ScrollBars.Vertical;
-            _nowSummary.Font = new Font("Consolas", 9.5f);
-            _nowSummary.BackColor = Color.White;
+            _nowSummary.Font = new Font("Segoe UI", 9.5f);
+            _nowSummary.BackColor = UiTheme.Surface;
+            _nowSummary.ForeColor = UiTheme.Text;
+            _nowSummary.BorderStyle = BorderStyle.FixedSingle;
+            FlowLayoutPanel nowControls = new FlowLayoutPanel();
+            nowControls.Dock = DockStyle.Bottom;
+            nowControls.Height = 32;
+            nowControls.BackColor = UiTheme.Bg;
+            _todayToggleButton = MakeButton("Today ▾", delegate { _nowShowToday = !_nowShowToday; RefreshAll(); });
+            _weekToggleButton = MakeButton("This week ▾", delegate { _nowShowWeek = !_nowShowWeek; RefreshAll(); });
+            nowControls.Controls.Add(_todayToggleButton);
+            nowControls.Controls.Add(_weekToggleButton);
+            summaryPanel.Controls.Add(_nowSummary);
+            summaryPanel.Controls.Add(nowControls);
 
             _transcript = new RichTextBox();
             _transcript.Dock = DockStyle.Fill;
             _transcript.ReadOnly = true;
             _transcript.BorderStyle = BorderStyle.FixedSingle;
             _transcript.Font = new Font("Segoe UI", 10f);
-            _transcript.BackColor = Color.White;
+            _transcript.BackColor = UiTheme.Surface;
+            _transcript.ForeColor = UiTheme.Text;
             _transcript.DetectUrls = false;
 
             TableLayoutPanel inputRow = new TableLayoutPanel();
@@ -329,8 +407,8 @@ namespace Aegis.Windows
                 MakeButton("Import roadmap", delegate { ImportRoadmap(); }),
                 MakeButton("Settings", delegate { OpenSettings(); }));
 
-            layout.Controls.Add(_focusLabel, 0, 0);
-            layout.Controls.Add(_nowSummary, 0, 1);
+            layout.Controls.Add(focusPanel, 0, 0);
+            layout.Controls.Add(summaryPanel, 0, 1);
             layout.Controls.Add(_transcript, 0, 2);
             layout.Controls.Add(inputRow, 0, 3);
             layout.Controls.Add(actions, 0, 4);
@@ -700,51 +778,91 @@ namespace Aegis.Windows
 
         private void RefreshFocusLocked(long now)
         {
-            FocusSuggestion focus = FocusEngine.Suggest(_store.State, now);
-            _focusLabel.Text = focus.HasSuggestion && focus.Task != null
-                ? "Focus now: " + focus.Task.Title + "  (" + focus.Priority.Label + " priority)"
-                : "Nothing urgent is waiting.";
+            NowSnapshot snapshot = NowBriefing.Build(_store.State, _store.Device, now);
+            FocusStatus focus = snapshot.Focus;
+            string title = snapshot.DoThisNow.Title;
+            string timeLine;
+            if (focus.State == "active" && focus.IsOverrun)
+                timeLine = "Overrun by " + Math.Max(1, (int)Math.Ceiling((focus.ElapsedMs - focus.PlannedMinutes * 60000L) / 60000.0)) + " min";
+            else if (focus.State == "active")
+                timeLine = Math.Max(1, (int)Math.Ceiling(focus.RemainingMs / 60000.0)) + " min left";
+            else if (focus.State == "break")
+                timeLine = "Break — " + Math.Max(1, (int)Math.Ceiling(focus.BreakRemainingMs / 60000.0)) + " min left";
+            else if (focus.State == "paused")
+                timeLine = "Paused — " + (focus.RemainingMs / 60000) + " min left";
+            else if (snapshot.DoThisNow.Minutes > 0)
+                timeLine = "About " + snapshot.DoThisNow.Minutes + " min remaining";
+            else
+                timeLine = snapshot.DoThisNow.Detail;
+            _focusLabel.Text = title + (timeLine.Length > 0 ? "  —  " + timeLine : "");
+            _focusDetailLabel.Text = snapshot.DoThisNow.Detail;
+            bool idle = focus.State != "active" && focus.State != "paused" && focus.State != "break";
+            _focusStartButton.Enabled = idle;
+            _focusQuick15Button.Enabled = idle;
+            _focusQuick45Button.Enabled = idle;
+            _focusPauseButton.Enabled = focus.State == "active";
+            _focusResumeButton.Enabled = focus.State == "paused" || focus.State == "break";
+            _focusBreakButton.Text = focus.State == "break" ? "On break" : "Take 5-min break";
+            _focusBreakButton.Enabled = focus.State == "active" || focus.State == "paused" || idle;
+            _focusCompleteButton.Enabled = !idle;
+            _focusCancelButton.Enabled = !idle;
         }
 
         private void RefreshNowSummaryLocked(long now)
         {
             AegisState state = _store.State;
+            NowSnapshot snapshot = NowBriefing.Build(state, _store.Device, now);
             StringBuilder sb = new StringBuilder();
-            DateTime today = TimeUtil.MillsToLocal(now).Date;
-            sb.AppendLine("TODAY — " + TimeUtil.FormatDayLong(today));
-            PlanResult planResult = CapacityEngine.BuildPlan(state, now, 1);
-            DayPlan todayPlan = planResult.Days.Count > 0 ? planResult.Days[0] : null;
-            if (todayPlan != null)
+            sb.AppendLine("NEXT COMMITMENT");
+            sb.AppendLine("  " + snapshot.NextCommitment.Title + (snapshot.NextCommitment.Time.Length > 0 ? "  ·  " + snapshot.NextCommitment.Time : ""));
+            if (snapshot.NextCommitment.Detail.Length > 0) sb.AppendLine("  " + snapshot.NextCommitment.Detail);
+            sb.AppendLine();
+            sb.AppendLine("PRESSING ISSUES");
+            if (snapshot.PressingIssues.Count == 0) sb.AppendLine("  Nothing pressing right now.");
+            else foreach (NowItem issue in snapshot.PressingIssues.Take(3))
             {
-                string load = todayPlan.AvailableMinutes > 0
-                    ? ((int)Math.Round(100.0 * todayPlan.PlannedMinutes / todayPlan.AvailableMinutes)) + "% of available time"
-                    : (todayPlan.PlannedMinutes > 0 ? "no available time" : "no available time left today");
-                sb.AppendLine("  Capacity " + todayPlan.CapacityMinutes + " min · busy events " + todayPlan.EventMinutes + " min · available " + todayPlan.AvailableMinutes + " min · planned " + todayPlan.PlannedMinutes + " min (" + load + ")");
-                foreach (string summary in todayPlan.EventSummaries.Take(6)) sb.AppendLine("  EVENT  " + summary);
-                foreach (PlanItem item in todayPlan.Items)
-                    sb.AppendLine("  " + TimeUtil.FormatMinuteOfDay(item.StartMinute) + "–" + TimeUtil.FormatMinuteOfDay(item.EndMinute) + "  " + item.Title + "  [" + item.Minutes + " min, " + item.PriorityLabel + "]");
-                if (todayPlan.Items.Count == 0) sb.AppendLine("  Nothing is planned for today.");
+                sb.AppendLine("  ! " + issue.Title);
+                sb.AppendLine("    " + issue.Detail);
             }
-            List<RiskWarning> risks = RiskEngine.DetectAll(state, now, 7);
-            if (risks.Count > 0)
+            sb.AppendLine();
+            sb.AppendLine("WEEKLY FOCUS");
+            sb.AppendLine("  " + snapshot.Weekly.Message);
+            sb.AppendLine();
+            sb.AppendLine("TODAY" + (_nowShowToday ? " — remaining schedule" : " — collapsed"));
+            if (_nowShowToday)
             {
-                sb.AppendLine("RISKS");
-                foreach (RiskWarning risk in risks.OrderByDescending(r => r.Severity).Take(4))
-                    sb.AppendLine("  ! " + risk.Detail);
+                if (snapshot.TodayItems.Count == 0) sb.AppendLine("  Nothing else scheduled today.");
+                else foreach (NowItem item in snapshot.TodayItems)
+                    sb.AppendLine("  " + item.Title + "  ·  " + item.Detail);
             }
+            else if (snapshot.TodayItems.Count > 0)
+                sb.AppendLine("  Next: " + snapshot.TodayItems[0].Title + "  ·  " + snapshot.TodayItems[0].Detail);
+            sb.AppendLine();
+            sb.AppendLine("THIS WEEK" + (_nowShowWeek ? " — workload and upcoming" : " — collapsed"));
+            if (_nowShowWeek)
+            {
+                foreach (NowItem item in snapshot.ThisWeekItems)
+                    sb.AppendLine("  " + item.Title + "  ·  " + item.Detail);
+            }
+            else if (snapshot.ThisWeekItems.Count > 0)
+                sb.AppendLine("  " + snapshot.ThisWeekItems[0].Detail);
+            sb.AppendLine();
+            DeviceSettings device = _store.Device;
             sb.AppendLine("Open tasks: " + StateQuery.OpenTasks(state).Count
                 + " · Active projects: " + state.Projects.Count(p => p.IsActive)
                 + " · Active goals: " + state.Goals.Count(g => g.IsActive)
                 + " · Memories: " + state.Memories.Count(m => !m.Deleted));
-            DeviceSettings device = _store.Device;
             sb.AppendLine("Google Calendar: " + (device.GoogleConnected
                 ? "connected" + (device.LastGoogleSyncAt > 0 ? ", last sync " + TimeUtil.FormatDateTime(device.LastGoogleSyncAt) : "")
-                : (String.IsNullOrWhiteSpace(device.GoogleClientId) ? "not configured" : "not connected")));
-            sb.AppendLine("Sync: " + (_syncServer != null && _syncServer.Running ? "server listening on port " + _syncServer.Port : "server off")
-                + (device.LastSyncAt > 0 ? " · last sync " + TimeUtil.FormatDateTime(device.LastSyncAt) : " · not synced yet")
+                : (String.IsNullOrWhiteSpace(device.GoogleClientId) ? "not configured" : "not connected"))
+                + " · Sync: " + (_syncServer != null && _syncServer.Running ? "listening on port " + _syncServer.Port : "off")
                 + " · Activity tracking: " + (device.ActivityEnabled ? "on" : "off"));
-            sb.AppendLine("AI assistance: " + (device.LlmEnabled ? "enabled (" + device.LlmModel + " at " + device.LlmBaseUrl + ")" : "off (optional)"));
+            sb.AppendLine("AI assistance: " + (device.LlmEnabled ? "enabled (" + device.LlmModel + " at " + device.LlmBaseUrl + ")" : "off (optional)")
+                + " · Local fallback: " + (device.LlmFallbackEnabled ? device.LlmFallbackModel + " at " + device.LlmFallbackBaseUrl : "off")
+                + " · Cloud voice: " + (device.UseCloudTts ? device.TtsModel + " (" + device.TtsVoice + ")" : "off"));
             _nowSummary.Text = sb.ToString();
+            if (_todayToggleButton != null) _todayToggleButton.Text = _nowShowToday ? "Today ▴" : "Today ▾";
+            if (_weekToggleButton != null) _weekToggleButton.Text = _nowShowWeek ? "This week ▴" : "This week ▾";
         }
 
         private void RefreshTasksLocked(long now)

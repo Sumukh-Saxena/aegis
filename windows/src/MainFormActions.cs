@@ -24,7 +24,6 @@ namespace Aegis.Windows
         private bool _backupBusy;
         private string _lastProactiveDate = "";
         private string _lastProactiveSignature = "";
-        private long _lastDistractionAlertHour;
         private long _nextAutoSyncAt;
         private int _autoSyncBackoffSeconds = 60;
         private long _nextAutoGoogleSyncAt;
@@ -125,10 +124,20 @@ namespace Aegis.Windows
             if (_transcript.TextLength > 60000) _transcript.Clear();
             _transcript.SelectionStart = _transcript.TextLength;
             _transcript.SelectionLength = 0;
-            _transcript.SelectionColor = color;
+            _transcript.SelectionColor = ReadableTranscriptColor(color);
             _transcript.AppendText(speaker + ": " + (text ?? "") + Environment.NewLine + Environment.NewLine);
             _transcript.SelectionStart = _transcript.TextLength;
             _transcript.ScrollToCaret();
+        }
+
+        private static Color ReadableTranscriptColor(Color color)
+        {
+            if (color.GetBrightness() >= 0.55f) return color;
+            if (color.R > color.G && color.R > color.B) return UiTheme.Danger;
+            if (color.G > color.R && color.G > color.B) return UiTheme.Success;
+            if (color.B > color.R && color.B > color.G) return Color.FromArgb(0x7F, 0xB0, 0xFF);
+            if (color.R > 150 && color.G > 80 && color.B < 100) return UiTheme.Warn;
+            return UiTheme.Text;
         }
 
         private void SetStatus(string text)
@@ -200,7 +209,7 @@ namespace Aegis.Windows
                 if (userInitiated) SetStatus("Speech suppressed: no active audio output device.");
                 return;
             }
-            try { _speech.Speak(text, device, onDone); }
+            try { _speech.Speak(text, device, _store.Secrets, onDone); }
             catch (Exception exception) { SetStatus("Speech output failed: " + exception.Message); }
         }
 
@@ -443,7 +452,10 @@ namespace Aegis.Windows
                 }
                 else
                 {
-                    outcome = FinishOutcomeLocked(_conversation.Execute(_store.State, parsed, now, source), now, source, fromVoice);
+                    CommandOutcome baseOutcome = parsed.Intent == CommandIntent.StartFocus || parsed.Intent == CommandIntent.TakeBreak
+                        ? ExecuteFocusIntentLocked(parsed, now)
+                        : _conversation.Execute(_store.State, parsed, now, source);
+                    outcome = FinishOutcomeLocked(baseOutcome, now, source, fromVoice);
                     _store.SaveState();
                 }
             }
@@ -472,9 +484,104 @@ namespace Aegis.Windows
             {
                 if (fromVoice) Speak(outcome.Message, true);
                 DialogResult answer = MessageBox.Show(this, outcome.Message, "Confirm with Aegis", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, answer == DialogResult.Yes && turn == _conversationTurn, TimeUtil.Now(), source);
+                bool confirmed = answer == DialogResult.Yes && turn == _conversationTurn;
+                if (outcome.Pending.Intent == CommandIntent.StartFocus || outcome.Pending.Intent == CommandIntent.TakeBreak)
+                {
+                    if (confirmed) outcome = ExecuteFocusIntentLocked(outcome.Pending, TimeUtil.Now());
+                    else outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, false, TimeUtil.Now(), source);
+                }
+                else outcome = CommandProcessor.Confirm(_store.State, outcome.Pending, confirmed, TimeUtil.Now(), source);
             }
             return outcome;
+        }
+
+        private CommandOutcome ExecuteFocusIntentLocked(ParsedCommand cmd, long now)
+        {
+            if (cmd == null) return CommandProcessor.Failure("I didn't understand that.");
+            if (cmd.ReviewProposal)
+            {
+                if (cmd.Intent == CommandIntent.StartFocus)
+                {
+                    int planned = FocusCoach.ClampFocusMinutes(cmd.Minutes);
+                    string label = String.IsNullOrWhiteSpace(cmd.Title) ? "" : " on '" + cmd.Title.Trim() + "'";
+                    return new CommandOutcome { NeedsConfirmation = true, Pending = cmd, Message = "Start a " + planned + "-minute focus session" + label + "?" };
+                }
+                return new CommandOutcome { NeedsConfirmation = true, Pending = cmd, Message = "Take a " + FocusCoach.ClampBreakMinutes(cmd.Minutes) + "-minute break?" };
+            }
+            if (cmd.Intent == CommandIntent.StartFocus)
+            {
+                string title = (cmd.Title ?? "").Trim();
+                string taskId = "";
+                if (title.Length > 0)
+                {
+                    List<TaskItem> matches = CommandProcessor.FindOpenTaskMatches(_store.State, title);
+                    string normalized = CommandProcessor.NormalizeQuery(title);
+                    TaskItem exact = matches.FirstOrDefault(t => CommandProcessor.NormalizeQuery(t.Title) == normalized);
+                    if (exact != null) { taskId = exact.Id; title = exact.Title; }
+                    else if (matches.Count == 1) { taskId = matches[0].Id; title = matches[0].Title; }
+                }
+                string message = FocusCoach.Start(_store.Device, title, taskId, cmd.Minutes, now);
+                _store.SaveDevice();
+                return CommandProcessor.Success(message);
+            }
+            if (cmd.Intent == CommandIntent.TakeBreak)
+            {
+                string message = FocusCoach.TakeBreak(_store.Device, cmd.Minutes, now);
+                _store.SaveDevice();
+                return CommandProcessor.Success(message);
+            }
+            return CommandProcessor.Failure("I didn't understand that.");
+        }
+
+        private void FocusButtonAction(string action, int minutes)
+        {
+            string message = "";
+            lock (_stateGate)
+            {
+                long now = TimeUtil.Now();
+                if (action == "start")
+                {
+                    if (_store.Device.FocusState == "active" || _store.Device.FocusState == "paused" || _store.Device.FocusState == "break")
+                    {
+                        message = "A focus session is already in progress.";
+                    }
+                    else
+                    {
+                        string title = "";
+                        string taskId = "";
+                        FocusSuggestion suggestion = FocusEngine.Suggest(_store.State, now);
+                        if (suggestion.HasSuggestion && suggestion.Task != null)
+                        {
+                            title = suggestion.Task.Title;
+                            taskId = suggestion.Task.Id;
+                        }
+                        message = FocusCoach.Start(_store.Device, title, taskId, minutes, now);
+                        _store.SaveDevice();
+                    }
+                }
+                else if (action == "pause") message = FocusCoach.Pause(_store.Device, now);
+                else if (action == "resume") message = FocusCoach.Resume(_store.Device, now);
+                else if (action == "break") message = FocusCoach.TakeBreak(_store.Device, minutes <= 0 ? 5 : minutes, now);
+                else if (action == "complete")
+                {
+                    message = FocusCoach.Complete(_store.State, _store.Device, now);
+                    _store.SaveState();
+                }
+                else if (action == "cancel") message = FocusCoach.Cancel(_store.Device);
+                if (action != "start" || message.StartsWith("Focus session started", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (action != "complete") _store.SaveDevice();
+                }
+                else
+                {
+                    // A no-op message (already running) should not persist intermediate state changes.
+                    _store.SaveDevice();
+                }
+            }
+            AppendTranscript("Aegis", message, Color.Black);
+            SetStatus(message);
+            if (_lastSpokenReply != null) _lastSpokenReply = ConversationSpeech(message);
+            RefreshAll();
         }
 
         private void PresentOutcome(CommandOutcome outcome, bool userInitiatedVoice)
@@ -546,6 +653,7 @@ namespace Aegis.Windows
             return parsed.Intent == CommandIntent.Help || parsed.Intent == CommandIntent.Pause || parsed.Intent == CommandIntent.Council
                 || parsed.Intent == CommandIntent.Recall || parsed.Intent == CommandIntent.ListTasks
                 || parsed.Intent == CommandIntent.Agenda || parsed.Intent == CommandIntent.Focus
+                || parsed.Intent == CommandIntent.StartFocus || parsed.Intent == CommandIntent.TakeBreak
                 || parsed.Intent == CommandIntent.Conversation && (parsed.Range == "greeting" || parsed.Range == "clarify" || parsed.Range == "move")
                 || text.StartsWith("add task ", StringComparison.Ordinal);
         }
@@ -577,22 +685,28 @@ namespace Aegis.Windows
             int turn = _conversationTurn;
             var cancellation = new CancellationTokenSource();
             _dialogueCancellation = cancellation;
-            LlmClient llm;
             AegisState snapshot;
             DeviceSettings settings;
+            LocalSecrets secrets;
             DialogueMessage[] history = _dialogueHistory.Skip(Math.Max(0, _dialogueHistory.Count - 8)).ToArray();
             lock (_stateGate)
             {
-                llm = BuildLlmClientLocked();
                 settings = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(_store.Device));
+                secrets = new LocalSecrets
+                {
+                    LlmApiKey = _store.Secrets.LlmApiKey ?? "",
+                    TranscriptionApiKey = _store.Secrets.TranscriptionApiKey ?? ""
+                };
                 snapshot = SnapshotStateLocked(_store.State);
             }
-            if (!settings.LlmEnabled || !llm.IsConfigured)
+            LlmClient primary = AiRouter.PrimaryClient(settings, secrets);
+            bool fallbackReady = AiRouter.HasFallback(settings) && AiProviders.IsLoopbackUrl(settings.LlmFallbackBaseUrl);
+            if (!settings.LlmEnabled || (!primary.IsConfigured && !fallbackReady))
             {
                 ShowAiUnavailable("Set an AI endpoint and model in Settings.", speakReply, offlineText);
                 return;
             }
-            SetStatus("Asking " + llm.ModelName + "...");
+            SetStatus("Asking " + (primary.IsConfigured ? primary.ModelName : settings.LlmFallbackModel) + "...");
             ThreadPool.QueueUserWorkItem(delegate
             {
                 var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -600,7 +714,7 @@ namespace Aegis.Windows
                 string error = null;
                 try
                 {
-                    reply = llm.Converse(snapshot, settings, question, history, delegate
+                    reply = AiRouter.Converse(snapshot, settings, secrets, question, history, delegate
                     {
                         lock (_stateGate)
                         {
@@ -623,6 +737,8 @@ namespace Aegis.Windows
                     _voiceError = error ?? "";
                     if (reply == null) { ShowAiUnavailable(error, speakReply, offlineText); return; }
                     _voiceTools = reply.Tools;
+                    if (reply.UsedFallback && !String.IsNullOrWhiteSpace(reply.FallbackNotice))
+                        AppendTranscript("Aegis", reply.FallbackNotice, Color.DarkOrange);
                     if (reply.Proposal != null)
                     {
                         CommandOutcome outcome;
@@ -630,7 +746,10 @@ namespace Aegis.Windows
                         _voiceIntent = reply.Proposal.Intent.ToString();
                         lock (_stateGate)
                         {
-                            outcome = FinishOutcomeLocked(_conversation.Execute(_store.State, reply.Proposal, now, "ai"), now, "ai", speakReply);
+                            CommandOutcome baseOutcome = reply.Proposal.Intent == CommandIntent.StartFocus || reply.Proposal.Intent == CommandIntent.TakeBreak
+                                ? ExecuteFocusIntentLocked(reply.Proposal, now)
+                                : _conversation.Execute(_store.State, reply.Proposal, now, "ai");
+                            outcome = FinishOutcomeLocked(baseOutcome, now, "ai", speakReply);
                             if (outcome.Success) _store.SaveState();
                         }
                         RememberDialogue(settings, question, outcome.Success ? "The user confirmed the proposed action." : "The proposed action was not applied.");
@@ -640,7 +759,7 @@ namespace Aegis.Windows
                     }
                     RememberDialogue(settings, question, reply.Text);
                     AppendTranscript("Aegis (AI)", reply.Text, Color.DarkGreen);
-                    SetStatus("AI reply received.");
+                    SetStatus(reply.UsedFallback && !String.IsNullOrWhiteSpace(reply.FallbackNotice) ? reply.FallbackNotice : "AI reply received.");
                     _lastSpokenReply = ConversationSpeech(reply.Text);
                     if (speakReply) SpeakReply(_lastSpokenReply, true);
                 })); }
@@ -662,9 +781,19 @@ namespace Aegis.Windows
             {
                 long now = TimeUtil.Now();
                 ParsedCommand fallback = _conversation.Parse(offlineText, now);
-                if (LocalFastPath(fallback, "") || fallback.Intent == CommandIntent.Conversation || fallback.Intent == CommandIntent.Briefing)
+                if (fallback.Intent != CommandIntent.Unknown)
                 {
-                    lock (_stateGate) PresentOutcome(_conversation.Execute(_store.State, fallback, now, "offline"), fromVoice);
+                    CommandOutcome outcome;
+                    lock (_stateGate)
+                    {
+                        CommandOutcome local = fallback.Intent == CommandIntent.StartFocus || fallback.Intent == CommandIntent.TakeBreak
+                            ? ExecuteFocusIntentLocked(fallback, now)
+                            : _conversation.Execute(_store.State, fallback, now, "offline");
+                        outcome = FinishOutcomeLocked(local, now, "offline", fromVoice);
+                        if (outcome.Success) _store.SaveState();
+                    }
+                    PresentOutcome(outcome, fromVoice);
+                    RefreshAll();
                     return;
                 }
             }
@@ -755,6 +884,18 @@ namespace Aegis.Windows
                     if (RecurrenceEngine.Materialize(_store.State, now, 7) > 0) dirtyState = true;
                     if (StateQuery.PruneOldActivities(_store.State, now) > 0) dirtyState = true;
                 }
+                if (FocusCoach.AutoResumeIfBreakEnded(_store.Device, now)) dirtyDevice = true;
+                if (_store.Device.FocusState == "active")
+                {
+                    FocusOverrunAlert overrun = FocusCoach.OverrunCheck(_store.State, _store.Device, now);
+                    if (overrun != null)
+                    {
+                        dirtyDevice = true;
+                        proactiveText = overrun.Detail;
+                        if (trayText == null) { trayTitle = "Aegis focus overrun"; trayText = overrun.Detail; }
+                        if (speakText == null) speakText = overrun.Detail;
+                    }
+                }
                 if (_store.Device.ActivityEnabled)
                 {
                     if (_sampler.Sample(_store.State, _store.Device, now))
@@ -762,25 +903,27 @@ namespace Aegis.Windows
                         dirtyState = true;
                         dirtyDevice = true;
                     }
-                    int alertThreshold = _store.State.Settings.DistractionAlertMinutes;
-                    long hourStart = now - (now % 3600000L);
-                    if (alertThreshold > 0 && _lastDistractionAlertHour != hourStart)
+                    if (_sampler.CurrentApp.Length > 0 && !IsQuietHours(now, _store.Device))
                     {
-                        List<ActivityRecord> hourDistractions = _store.State.Activities
+                        long hourStart = now - (now % 3600000L);
+                        int appMinutes = _store.State.Activities
                             .Where(a => !a.Deleted && a.DeviceId == _store.Device.DeviceId && a.StartedAt == hourStart
-                                && String.Equals(a.Category, "distraction", StringComparison.OrdinalIgnoreCase))
-                            .ToList();
-                        int distracted = hourDistractions.Sum(a => Math.Max(0, a.Minutes));
-                        if (distracted >= alertThreshold)
+                                && String.Equals(a.Category, "distraction", StringComparison.OrdinalIgnoreCase)
+                                && String.Equals(a.AppName, _sampler.CurrentApp, StringComparison.OrdinalIgnoreCase))
+                            .Sum(a => Math.Max(0, a.Minutes));
+                        DistractionIntervention intervention = DistractionPolicy.Evaluate(_store.State, _store.Device, now,
+                            _sampler.CurrentApp, _sampler.CurrentContext, _sampler.CurrentCategory, appMinutes);
+                        if (intervention.ShouldAlert)
                         {
-                            _lastDistractionAlertHour = hourStart;
-                            ActivityRecord topApp = hourDistractions.OrderByDescending(a => a.Minutes).FirstOrDefault();
-                            string msg = topApp != null
-                                ? "Heads-up: about " + distracted + " min in distraction-classified apps this hour (mostly " + topApp.AppName + "). Consider returning to your priority."
-                                : "Heads-up: about " + distracted + " min in distraction-classified apps this hour. Consider taking a reset.";
+                            dirtyDevice = true;
+                            string msg = intervention.Message;
+                            if (intervention.SuggestRestriction && !_store.Device.DistractionRestrictionEnabled)
+                                msg += " You can enable optional focus restriction in Settings.";
                             proactiveText = msg;
-                            if (trayText == null) { trayTitle = "Aegis distraction check"; trayText = msg; }
-                            if (speakText == null) speakText = msg;
+                            if (trayText == null) { trayTitle = "Aegis focus check"; trayText = msg; }
+                            if (speakText == null && intervention.Stage >= 3 && _store.Device.SpeakReminders) speakText = msg;
+                            if (intervention.ApplyRestriction)
+                                _sampler.MinimizeForegroundApp(intervention.AppName);
                         }
                     }
                 }
@@ -874,6 +1017,10 @@ namespace Aegis.Windows
             }
             if (speakText != null) Speak(speakText, false);
             if (dirtyState || dirtyDevice || scheduledBriefing != null || proactiveText != null) RefreshAll();
+            else if (_focusLabel.Visible)
+            {
+                lock (_stateGate) RefreshFocusLocked(TimeUtil.Now());
+            }
 
             // Automatic periodic LAN sync (when enabled + configured, with exponential backoff).
             long tickNow = TimeUtil.Now();

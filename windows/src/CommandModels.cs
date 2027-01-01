@@ -30,7 +30,9 @@ namespace Aegis.Windows
         Focus,
         Council,
         Conversation,
-        PauseSeries
+        PauseSeries,
+        StartFocus,
+        TakeBreak
     }
 
     public sealed class ParsedCommand

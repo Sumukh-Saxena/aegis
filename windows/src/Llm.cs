@@ -286,5 +286,8 @@ namespace Aegis.Windows
     {
         public string Text, Tools;
         public ParsedCommand Proposal;
+        public bool UsedFallback;
+        public string Provider = "";
+        public string FallbackNotice = "";
     }
 }

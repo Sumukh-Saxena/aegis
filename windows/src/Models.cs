@@ -582,6 +582,38 @@ namespace Aegis.Windows
             LastActivitySampleAt = 0;
             LastSyncAt = 0;
             LastGoogleSyncAt = 0;
+            UseCloudTts = false;
+            TtsBaseUrl = "https://api.groq.com/openai/v1/audio/speech";
+            TtsModel = "canopylabs/orpheus-v1-english";
+            TtsVoice = "troy";
+            LlmFallbackEnabled = true;
+            LlmFallbackBaseUrl = "http://localhost:11434/v1";
+            LlmFallbackModel = "qwen3:4b";
+            FocusState = "idle";
+            FocusTaskId = "";
+            FocusTaskTitle = "";
+            FocusPlannedMinutes = 25;
+            FocusStartedAt = 0;
+            FocusElapsedMs = 0;
+            FocusSegmentStartedAt = 0;
+            BreakStartedAt = 0;
+            BreakUntil = 0;
+            FocusOverrunAlertMinutes = 0;
+            WeeklyFocusGoalMinutes = 600;
+            DistractionInterventionsEnabled = true;
+            DistractionStage1Minutes = 3;
+            DistractionStage2Minutes = 8;
+            DistractionStage3Minutes = 15;
+            DistractionStage4Minutes = 25;
+            DistractionRestrictionEnabled = false;
+            AllowEducationalContent = true;
+            AllowEssentialCommunication = true;
+            RecreationUntil = 0;
+            LastDistractionAlertAt = 0;
+            DistractionStage = 0;
+            LastDistractionApp = "";
+            OnboardingCompleted = false;
+            OnboardingVersion = 0;
         }
 
         public string DeviceId { get; set; }
@@ -660,6 +692,38 @@ namespace Aegis.Windows
         public long LastActivitySampleAt { get; set; }
         public long LastSyncAt { get; set; }
         public long LastGoogleSyncAt { get; set; }
+        public bool UseCloudTts { get; set; }
+        public string TtsBaseUrl { get; set; }
+        public string TtsModel { get; set; }
+        public string TtsVoice { get; set; }
+        public bool LlmFallbackEnabled { get; set; }
+        public string LlmFallbackBaseUrl { get; set; }
+        public string LlmFallbackModel { get; set; }
+        public string FocusState { get; set; }
+        public string FocusTaskId { get; set; }
+        public string FocusTaskTitle { get; set; }
+        public int FocusPlannedMinutes { get; set; }
+        public long FocusStartedAt { get; set; }
+        public long FocusElapsedMs { get; set; }
+        public long FocusSegmentStartedAt { get; set; }
+        public long BreakStartedAt { get; set; }
+        public long BreakUntil { get; set; }
+        public int FocusOverrunAlertMinutes { get; set; }
+        public int WeeklyFocusGoalMinutes { get; set; }
+        public bool DistractionInterventionsEnabled { get; set; }
+        public int DistractionStage1Minutes { get; set; }
+        public int DistractionStage2Minutes { get; set; }
+        public int DistractionStage3Minutes { get; set; }
+        public int DistractionStage4Minutes { get; set; }
+        public bool DistractionRestrictionEnabled { get; set; }
+        public bool AllowEducationalContent { get; set; }
+        public bool AllowEssentialCommunication { get; set; }
+        public long RecreationUntil { get; set; }
+        public long LastDistractionAlertAt { get; set; }
+        public int DistractionStage { get; set; }
+        public string LastDistractionApp { get; set; }
+        public bool OnboardingCompleted { get; set; }
+        public int OnboardingVersion { get; set; }
 
         public void Normalize()
         {
@@ -698,6 +762,31 @@ namespace Aegis.Windows
             if (LastMorningBriefingDate == null) LastMorningBriefingDate = "";
             if (LastEveningBriefingDate == null) LastEveningBriefingDate = "";
             if (LastWeeklyBriefingDate == null) LastWeeklyBriefingDate = "";
+            if (TtsBaseUrl == null) TtsBaseUrl = "https://api.groq.com/openai/v1/audio/speech";
+            if (TtsModel == null) TtsModel = "canopylabs/orpheus-v1-english";
+            if (TtsVoice == null) TtsVoice = "troy";
+            if (LlmFallbackBaseUrl == null) LlmFallbackBaseUrl = "http://localhost:11434/v1";
+            if (LlmFallbackModel == null) LlmFallbackModel = "qwen3:4b";
+            if (String.IsNullOrEmpty(FocusState)) FocusState = "idle";
+            if (FocusState != "idle" && FocusState != "active" && FocusState != "paused" && FocusState != "break") FocusState = "idle";
+            if (FocusTaskId == null) FocusTaskId = "";
+            if (FocusTaskTitle == null) FocusTaskTitle = "";
+            if (FocusPlannedMinutes < 5 || FocusPlannedMinutes > 240) FocusPlannedMinutes = 25;
+            if (FocusStartedAt < 0) FocusStartedAt = 0;
+            if (FocusElapsedMs < 0) FocusElapsedMs = 0;
+            if (FocusSegmentStartedAt < 0) FocusSegmentStartedAt = 0;
+            if (BreakStartedAt < 0) BreakStartedAt = 0;
+            if (BreakUntil < 0) BreakUntil = 0;
+            if (FocusOverrunAlertMinutes < 0) FocusOverrunAlertMinutes = 0;
+            if (WeeklyFocusGoalMinutes <= 0) WeeklyFocusGoalMinutes = 600;
+            if (DistractionStage1Minutes < 1) DistractionStage1Minutes = 3;
+            if (DistractionStage2Minutes <= DistractionStage1Minutes) DistractionStage2Minutes = DistractionStage1Minutes + 1;
+            if (DistractionStage3Minutes <= DistractionStage2Minutes) DistractionStage3Minutes = DistractionStage2Minutes + 1;
+            if (DistractionStage4Minutes <= DistractionStage3Minutes) DistractionStage4Minutes = DistractionStage3Minutes + 1;
+            if (DistractionStage < 0 || DistractionStage > 4) DistractionStage = 0;
+            if (LastDistractionApp == null) LastDistractionApp = "";
+            if (RecreationUntil < 0) RecreationUntil = 0;
+            if (LastDistractionAlertAt < 0) LastDistractionAlertAt = 0;
         }
     }
 

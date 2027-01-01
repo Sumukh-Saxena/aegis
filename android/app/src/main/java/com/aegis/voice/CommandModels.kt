@@ -27,7 +27,9 @@ enum class CommandIntent {
     FOCUS,
     COUNCIL,
     CONVERSATION,
-    PAUSE_SERIES
+    PAUSE_SERIES,
+    START_FOCUS,
+    TAKE_BREAK
 }
 
 class ParsedCommand {

@@ -18,6 +18,22 @@ class UpgradeTest {
     }
 
     @Test
+    fun untitledFocusResumesAfterBreakAndLogsWorkOnce() {
+        val state = freshState()
+        val device = DeviceSettings()
+        FocusCoach.start(device, "", "", 5, now)
+        FocusCoach.takeBreak(device, 2, now + 60000)
+        assertEquals("break", FocusCoach.status(device, now + 180000).state)
+        assertTrue(FocusCoach.autoResumeIfBreakEnded(device, now + 180000))
+        assertEquals(60000L, FocusCoach.elapsedMs(device, now + 180000))
+        assertNotNull(FocusCoach.overrunCheck(state, device, now + 480000))
+        assertNull(FocusCoach.overrunCheck(state, device, now + 480000))
+        FocusCoach.complete(state, device, now + 480000)
+        FocusCoach.complete(state, device, now + 480000)
+        assertEquals(6, state.workLogs.single().minutes)
+    }
+
+    @Test
     fun recurrenceMaterializesSevenIndependentOccurrencesWithoutDuplicates() {
         val state = freshState()
         val series = RecurringSeries().apply {

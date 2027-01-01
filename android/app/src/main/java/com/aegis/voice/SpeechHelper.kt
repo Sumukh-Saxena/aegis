@@ -2,10 +2,14 @@ package com.aegis.voice
 
 import android.content.Context
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import java.io.File
 
 /**
  * Extensible speech interfaces so alternative offline recognizers (e.g., Whisper/Vosk/Sherpa-ONNX),
@@ -32,7 +36,8 @@ object DisabledWakeWord : WakeWordPort {
 
 interface SpeechSynthesizerPort {
     fun availableVoices(): List<String>
-    fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)? = null, onSpoken: (() -> Unit)? = null)
+    fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)? = null,
+        onSpoken: (() -> Unit)? = null, secrets: LocalSecrets? = null)
     fun stop()
     fun shutdown()
 }
@@ -46,6 +51,10 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
     @Volatile private var ready: Boolean = false
     @Volatile private var localVoices: List<Voice> = emptyList()
     @Volatile private var activeUtterance: String? = null
+    @Volatile private var cloudGeneration: Int = 0
+    @Volatile private var cloudPlayer: MediaPlayer? = null
+    @Volatile private var cloudFile: File? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { result ->
         if (result == TextToSpeech.SUCCESS) {
             ready = true
@@ -68,13 +77,101 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
         return audio.ringerMode == AudioManager.RINGER_MODE_NORMAL
     }
 
-    override fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)?, onSpoken: (() -> Unit)?) {
-        if (message.isBlank() || !ready || !canSpeak(device, userInitiated)) {
+    override fun speak(message: String, device: DeviceSettings, userInitiated: Boolean, onDone: (() -> Unit)?,
+        onSpoken: (() -> Unit)?, secrets: LocalSecrets?) {
+        if (message.isBlank() || !canSpeak(device, userInitiated)) {
             onDone?.invoke()
             return
         }
         val styled = applyStyle(message, device.communicationStyle)
         if (styled.isBlank()) {
+            onDone?.invoke()
+            return
+        }
+        val generation = synchronized(this) {
+            val gen = ++cloudGeneration
+            stopPlaybackLocked()
+            gen
+        }
+        val keyPresent = secrets != null && GroqSpeech.resolveKey(secrets).isNotEmpty()
+        val useCloud = device.useCloudTts && keyPresent && GroqSpeech.isEndpoint(device.ttsBaseUrl) && device.ttsModel.isNotBlank()
+        if (useCloud) {
+            val deviceCopy = device.copy()
+            val secretCopy = LocalSecrets().apply {
+                llmApiKey = secrets!!.llmApiKey
+                transcriptionApiKey = secrets.transcriptionApiKey
+            }
+            Thread {
+                try {
+                    val wav = GroqSpeech.synthesize(deviceCopy, secretCopy, styled) { generation == cloudGeneration }
+                    if (generation != cloudGeneration) return@Thread
+                    val file = File(context.cacheDir, "aegis-tts-$generation.wav")
+                    file.writeBytes(wav)
+                    val player = MediaPlayer()
+                    try {
+                        player.setDataSource(file.absolutePath)
+                        player.prepare()
+                    } catch (error: Exception) {
+                        player.release()
+                        file.delete()
+                        throw error
+                    }
+                    player.setVolume(deviceCopy.volume.coerceIn(0, 100) / 100f, deviceCopy.volume.coerceIn(0, 100) / 100f)
+                    val current = synchronized(this) {
+                        if (generation != cloudGeneration) {
+                            player.release()
+                            file.delete()
+                            false
+                        } else {
+                            cloudPlayer = player
+                            cloudFile = file
+                            true
+                        }
+                    }
+                    if (!current) return@Thread
+                    player.setOnCompletionListener {
+                        val shouldNotify = synchronized(this) {
+                            if (cloudPlayer === player) {
+                                cloudPlayer = null
+                                cloudFile?.delete()
+                                cloudFile = null
+                                true
+                            } else false
+                        }
+                        if (shouldNotify) {
+                            onDone?.invoke()
+                            onSpoken?.invoke()
+                        }
+                    }
+                    player.setOnErrorListener { _, _, _ ->
+                        val shouldNotify = synchronized(this) {
+                            if (cloudPlayer === player) {
+                                cloudPlayer = null
+                                cloudFile?.delete()
+                                cloudFile = null
+                                true
+                            } else false
+                        }
+                        try { player.release() } catch (_: Exception) { }
+                        if (shouldNotify) onDone?.invoke()
+                        true
+                    }
+                    player.start()
+                } catch (error: Exception) {
+                    if (generation != cloudGeneration) return@Thread
+                    // Any cloud voice failure falls back to the native installed voice.
+                    mainHandler.post {
+                        if (generation == cloudGeneration) speakNative(styled, deviceCopy, onDone, onSpoken)
+                    }
+                }
+            }.start()
+            return
+        }
+        speakNative(styled, device, onDone, onSpoken)
+    }
+
+    private fun speakNative(styled: String, device: DeviceSettings, onDone: (() -> Unit)?, onSpoken: (() -> Unit)?) {
+        if (!ready) {
             onDone?.invoke()
             return
         }
@@ -125,13 +222,35 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
     private fun isOfflineVoice(voice: Voice): Boolean =
         !voice.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS !in voice.features.orEmpty()
 
+    private fun stopPlaybackLocked() {
+        val player = cloudPlayer
+        cloudPlayer = null
+        if (player != null) {
+            try { player.stop() } catch (_: Exception) { }
+            try { player.release() } catch (_: Exception) { }
+        }
+        val file = cloudFile
+        cloudFile = null
+        if (file != null) {
+            try { file.delete() } catch (_: Exception) { }
+        }
+    }
+
     override fun stop() {
+        synchronized(this) {
+            cloudGeneration++
+            stopPlaybackLocked()
+        }
         activeUtterance = null
         if (!ready) return
         try { tts.stop() } catch (exception: Exception) { }
     }
 
     override fun shutdown() {
+        synchronized(this) {
+            cloudGeneration++
+            stopPlaybackLocked()
+        }
         ready = false
         try { tts.stop() } catch (exception: Exception) { }
         try { tts.shutdown() } catch (exception: Exception) { }

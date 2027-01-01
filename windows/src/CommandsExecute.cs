@@ -27,6 +27,13 @@ namespace Aegis.Windows
                 case CommandIntent.Recall: return ApplyRecall(state, cmd);
                 case CommandIntent.Briefing: return ApplyBriefing(state, cmd, now);
                 case CommandIntent.Focus: return ApplyFocus(state, now);
+                case CommandIntent.StartFocus:
+                    if (!cmd.ReviewProposal) return Failure("Focus sessions are started by the local app.");
+                    return Review(cmd, "Start a " + FocusCoach.ClampFocusMinutes(cmd.Minutes) + "-minute focus session"
+                        + (String.IsNullOrWhiteSpace(cmd.Title) ? "" : " on '" + cmd.Title + "'") + "?");
+                case CommandIntent.TakeBreak:
+                    if (!cmd.ReviewProposal) return Failure("Breaks are started by the local app.");
+                    return Review(cmd, "Take a " + FocusCoach.ClampBreakMinutes(cmd.Minutes) + "-minute break?");
                 case CommandIntent.ListTasks: return ApplyListTasks(state, now);
                 case CommandIntent.Agenda: return BuildAgenda(state, cmd.Range, now);
                 case CommandIntent.Help: return Success(HelpText());

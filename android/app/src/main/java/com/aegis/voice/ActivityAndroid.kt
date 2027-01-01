@@ -148,6 +148,56 @@ object ActivityAndroid {
         return totals
     }
 
+    /** Returns the foreground application label right now, using only recent usage events. Never persisted. */
+    fun currentForegroundApp(context: Context, now: Long): String {
+        if (!hasUsageAccess(context)) return ""
+        val power = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+        if (power?.isInteractive != true || keyguard?.isKeyguardLocked == true) return ""
+        val manager = try {
+            context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        } catch (exception: Exception) {
+            return ""
+        }
+        val events = try {
+            manager.queryEvents(now - 15L * 60L * 1000L, now)
+        } catch (exception: Exception) {
+            return ""
+        } ?: return ""
+        var lastPackage = ""
+        var lastStamp = 0L
+        val event = UsageEvents.Event()
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event)
+            if (event.timeStamp < lastStamp) continue
+            if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                lastStamp = event.timeStamp
+                lastPackage = event.packageName ?: ""
+            } else if (event.eventType == UsageEvents.Event.MOVE_TO_BACKGROUND && event.packageName == lastPackage) {
+                lastStamp = event.timeStamp
+                lastPackage = ""
+            }
+        }
+        if (lastPackage.isEmpty() || lastPackage == context.packageName || lastPackage == "com.android.systemui") return ""
+        return appLabel(context.packageManager, lastPackage)
+    }
+
+    /** Returns distraction-classified minutes for one app label on this device in the current clock hour. */
+    fun currentHourDistractionMinutesForApp(store: LocalStore, now: Long, appName: String): Int {
+        if (appName.isBlank()) return 0
+        val local = TimeUtil.millsToLocal(now)
+        val hourStart = TimeUtil.dateTimeToMillis(local.withMinute(0).withSecond(0).withNano(0))
+        return store.state.activities
+            .filter {
+                !it.deleted &&
+                    it.deviceId == store.device.deviceId &&
+                    it.startedAt == hourStart &&
+                    it.category.equals("distraction", true) &&
+                    it.appName.equals(appName, true)
+            }
+            .sumOf { Math.max(0, it.minutes) }
+    }
+
     /** Returns distraction-classified minutes on this device in the current clock hour. */
     fun currentHourDistractionMinutes(store: LocalStore, now: Long): Int {
         val local = TimeUtil.millsToLocal(now)

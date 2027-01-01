@@ -73,6 +73,8 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private var currentTab: Tab = Tab.NOW
     private var showCompletedTasks = false
+    private var showTodayDetails = false
+    private var showWeekDetails = false
     private var memoryQuery = ""
     private var recognizer: SpeechRecognizer? = null
     private var pendingPermissionAction: String? = null
@@ -98,6 +100,16 @@ class MainActivity : Activity() {
             NotificationHelper.showQuickVoice(this)
         }
         handleVoiceLaunchIntent()
+        if (!app.withState { it.device.onboardingCompleted }) {
+            window.decorView.post { showOnboarding() }
+        }
+    }
+
+    private fun showOnboarding() {
+        EntityDialogs.showOnboardingDialog(this, app, speech) {
+            setStatus("Setup saved. You can change everything in Settings.")
+            renderCurrentTab()
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -109,7 +121,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         handleVoiceLaunchIntent()
-        if (currentTab == Tab.ACTIVITY) renderCurrentTab()
+        if (currentTab == Tab.ACTIVITY || currentTab == Tab.NOW) renderCurrentTab()
     }
 
     override fun onStop() {
@@ -257,31 +269,154 @@ class MainActivity : Activity() {
 
     private fun renderNowTab() {
         val now = TimeUtil.now()
-        val (focus, weekSummary) = app.withState { store ->
-            val f = FocusEngine.suggest(store.state, now)
-            val open = StateQuery.openTasks(store.state)
-            val overdueCount = open.count { it.dueAt > 0 && it.dueAt < now }
-            val plan = CapacityEngine.buildPlan(store.state, now, 7)
-            val conflicts = store.state.syncConflicts.count { !it.deleted && !it.resolved }
-            val conflictPart = if (conflicts > 0) " • $conflicts conflict(s)" else ""
-            f to "${open.size} open • ${overdueCount} overdue • ${plan.totalDueMinutes}m due / ${plan.totalAvailableMinutes}m free (7d)$conflictPart"
+        val snapshot = app.withState { store -> NowBriefing.build(store.state, store.device, now) }
+
+        val focus = snapshot.focus
+        val focusCard = UiStyle.card(this, UiStyle.PRIMARY_SOFT, UiStyle.BORDER)
+        focusCard.addView(UiStyle.badge(this, "DO THIS NOW", UiStyle.PRIMARY, UiStyle.NEUTRAL_BG))
+        focusCard.addView(UiStyle.spacer(this, 0, 6))
+        focusCard.addView(UiStyle.heading(this, snapshot.doThisNow.title, 19f))
+        fun minutesLeft(milliseconds: Long): Long = (milliseconds + 59999L) / 60000L
+        fun focusTime(status: FocusStatus): String = when {
+            status.state == "active" && status.isOverrun ->
+                "Overrun • ${minutesLeft(status.elapsedMs - status.plannedMinutes * 60000L)} min past plan"
+            status.state == "active" -> "${minutesLeft(status.remainingMs)} min left"
+            status.state == "break" && status.breakRemainingMs == 0L -> "Break finished"
+            status.state == "break" -> "Break • ${minutesLeft(status.breakRemainingMs)} min left"
+            status.state == "paused" -> "Paused • ${minutesLeft(status.remainingMs)} min left"
+            snapshot.doThisNow.minutes > 0 -> "About ${snapshot.doThisNow.minutes} min remaining"
+            else -> ""
+        }
+        val timeLine = focusTime(focus)
+        if (timeLine.isNotEmpty()) {
+            focusCard.addView(UiStyle.spacer(this, 0, 3))
+            val timerLabel = UiStyle.body(this, timeLine, if (focus.isOverrun) UiStyle.WARN else UiStyle.PRIMARY, 14f)
+            focusCard.addView(timerLabel)
+            if (focus.state == "active" || focus.state == "break") {
+                timerLabel.postDelayed(object : Runnable {
+                    override fun run() {
+                        if (!timerLabel.isAttachedToWindow || timerLabel.windowVisibility != View.VISIBLE) return
+                        val status = app.withState { FocusCoach.status(it.device, TimeUtil.now()) }
+                        timerLabel.text = focusTime(status)
+                        timerLabel.setTextColor(if (status.isOverrun) UiStyle.WARN else UiStyle.PRIMARY)
+                        timerLabel.postDelayed(this, 10000L)
+                    }
+                }, 10000L)
+            }
+        }
+        if (snapshot.doThisNow.detail.isNotBlank()) {
+            focusCard.addView(UiStyle.spacer(this, 0, 3))
+            focusCard.addView(UiStyle.body(this, snapshot.doThisNow.detail, UiStyle.TEXT, 12.5f))
+        }
+        focusCard.addView(UiStyle.spacer(this, 0, 8))
+        val focusButtons = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val focusRow = UiStyle.row(this)
+        when (focus.state) {
+            "active" -> {
+                focusRow.addView(UiStyle.secondaryButton(this, "Pause") { focusAction("pause") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.secondaryButton(this, "Take 5-min break") { focusAction("break") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.primaryButton(this, "Complete focus") { focusAction("complete") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.dangerButton(this, "Cancel") { focusAction("cancel") })
+            }
+            "paused" -> {
+                focusRow.addView(UiStyle.primaryButton(this, "Resume") { focusAction("resume") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.secondaryButton(this, "Take 5-min break") { focusAction("break") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.secondaryButton(this, "Complete focus") { focusAction("complete") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.dangerButton(this, "Cancel") { focusAction("cancel") })
+            }
+            "break" -> {
+                focusRow.addView(UiStyle.primaryButton(this, "Resume now") { focusAction("resume") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.secondaryButton(this, "Complete session") { focusAction("complete") })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.dangerButton(this, "Cancel") { focusAction("cancel") })
+            }
+            else -> {
+                val taskTitle = if (snapshot.doThisNow.kind == "task") snapshot.doThisNow.title else ""
+                focusRow.addView(UiStyle.primaryButton(this, "Start focus (25 min)") { focusAction("start", taskTitle, 25) })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.secondaryButton(this, "15 min") { focusAction("start", taskTitle, 15) })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.secondaryButton(this, "45 min") { focusAction("start", taskTitle, 45) })
+                focusRow.addView(UiStyle.spacer(this, 6))
+                focusRow.addView(UiStyle.secondaryButton(this, "Take 5-min break") { focusAction("break") })
+            }
+        }
+        focusButtons.addView(focusRow)
+        focusCard.addView(focusButtons)
+        contentContainer.addView(focusCard, UiStyle.matchWidth(10, this))
+
+        // 2. NEXT COMMITMENT — what, when and preparation.
+        val nextCard = UiStyle.card(this)
+        nextCard.addView(UiStyle.badge(this, "NEXT COMMITMENT", UiStyle.MUTED, UiStyle.NEUTRAL_BG))
+        nextCard.addView(UiStyle.spacer(this, 0, 5))
+        nextCard.addView(UiStyle.heading(this, snapshot.nextCommitment.title, 15.5f))
+        if (snapshot.nextCommitment.time.isNotBlank()) nextCard.addView(UiStyle.body(this, snapshot.nextCommitment.time, UiStyle.PRIMARY, 13f))
+        nextCard.addView(UiStyle.muted(this, snapshot.nextCommitment.detail, 12.5f))
+        contentContainer.addView(nextCard, UiStyle.matchWidth(8, this))
+
+        // 3. PRESSING ISSUES — top warnings only.
+        if (snapshot.pressingIssues.isNotEmpty()) {
+            val issuesCard = UiStyle.card(this, UiStyle.WARN_BG, UiStyle.WARN)
+            issuesCard.addView(UiStyle.badge(this, "PRESSING ISSUES", UiStyle.WARN, UiStyle.NEUTRAL_BG))
+            for (issue in snapshot.pressingIssues.take(3)) {
+                issuesCard.addView(UiStyle.spacer(this, 0, 5))
+                issuesCard.addView(UiStyle.body(this, issue.title, UiStyle.WARN, 13.5f))
+                issuesCard.addView(UiStyle.muted(this, issue.detail, 12f))
+            }
+            contentContainer.addView(issuesCard, UiStyle.matchWidth(8, this))
         }
 
-        val focusCard = UiStyle.card(this, UiStyle.PRIMARY_SOFT, UiStyle.BORDER)
-        focusCard.addView(UiStyle.muted(this, weekSummary, 11.5f))
-        focusCard.addView(UiStyle.spacer(this, 0, 4))
-        focusCard.addView(UiStyle.heading(this, focus.shortMessage, 16f))
-        focusCard.addView(UiStyle.body(this, focus.message, UiStyle.TEXT, 13f))
-        if (focus.warnings.isNotEmpty()) {
-            focusCard.addView(UiStyle.spacer(this, 0, 6))
-            focusCard.addView(UiStyle.badge(this, "⚠ " + focus.warnings.first().title, UiStyle.WARN, UiStyle.WARN_BG))
+        // 5. TODAY — expandable remaining schedule.
+        val todayCard = UiStyle.card(this)
+        val todayHead = UiStyle.row(this)
+        todayHead.addView(UiStyle.heading(this, "Today (${snapshot.todayItems.size})", 15f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        todayHead.addView(UiStyle.secondaryButton(this, if (showTodayDetails) "Hide" else "Show") {
+            showTodayDetails = !showTodayDetails
+            renderCurrentTab()
+        })
+        todayCard.addView(todayHead)
+        if (showTodayDetails) {
+            if (snapshot.todayItems.isEmpty()) {
+                todayCard.addView(UiStyle.muted(this, "Nothing else scheduled today."))
+            } else {
+                for (item in snapshot.todayItems) {
+                    todayCard.addView(UiStyle.spacer(this, 0, 4))
+                    todayCard.addView(UiStyle.body(this, item.title, UiStyle.TEXT, 13f))
+                    todayCard.addView(UiStyle.muted(this, item.detail, 11.5f))
+                }
+            }
+        } else if (snapshot.todayItems.isNotEmpty()) {
+            todayCard.addView(UiStyle.muted(this, "Next: " + snapshot.todayItems.first().title + " — " + snapshot.todayItems.first().detail, 12f))
         }
-        val activeSignals = app.withState { store -> SecretaryEngine.scan(store.state, now, null).take(2) }
-        for (sig in activeSignals) {
-            focusCard.addView(UiStyle.spacer(this, 0, 4))
-            focusCard.addView(UiStyle.muted(this, "• ${sig.title}: ${sig.detail}", 11.5f))
+        contentContainer.addView(todayCard, UiStyle.matchWidth(8, this))
+
+        // 6. THIS WEEK — expandable workload and upcoming deadlines.
+        val weekCard = UiStyle.card(this)
+        val weekHead = UiStyle.row(this)
+        weekHead.addView(UiStyle.heading(this, "This week", 15f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        weekHead.addView(UiStyle.secondaryButton(this, if (showWeekDetails) "Hide" else "Show") {
+            showWeekDetails = !showWeekDetails
+            renderCurrentTab()
+        })
+        weekCard.addView(weekHead)
+        weekCard.addView(UiStyle.body(this, snapshot.weekly.message, UiStyle.TEXT, 13.5f))
+        if (showWeekDetails) {
+            for (item in snapshot.thisWeekItems) {
+                weekCard.addView(UiStyle.spacer(this, 0, 4))
+                weekCard.addView(UiStyle.body(this, item.title, UiStyle.TEXT, 13f))
+                weekCard.addView(UiStyle.muted(this, item.detail, 11.5f))
+            }
+        } else if (snapshot.thisWeekItems.isNotEmpty()) {
+            weekCard.addView(UiStyle.muted(this, snapshot.thisWeekItems.first().detail, 12f))
         }
-        contentContainer.addView(focusCard, UiStyle.matchWidth(10, this))
+        contentContainer.addView(weekCard, UiStyle.matchWidth(10, this))
 
         // Command input bar
         val inputCard = UiStyle.card(this)
@@ -358,6 +493,40 @@ class MainActivity : Activity() {
             card.addView(UiStyle.body(this, message, UiStyle.TEXT, 13f))
             contentContainer.addView(card, UiStyle.matchWidth(8, this))
         }
+    }
+
+    private fun focusAction(action: String, taskTitle: String = "", minutes: Int = 25) {
+        val message = app.withState { store ->
+            val now = TimeUtil.now()
+            val msg = when (action) {
+                "start" -> {
+                    var title = taskTitle.trim()
+                    var taskId = ""
+                    if (title.isNotEmpty()) {
+                        val match = StateQuery.openTasks(store.state).firstOrNull { it.title.equals(title, ignoreCase = true) }
+                        if (match != null) { taskId = match.id; title = match.title }
+                    }
+                    FocusCoach.start(store.device, title, taskId, minutes, now)
+                }
+                "pause" -> FocusCoach.pause(store.device, now)
+                "resume" -> FocusCoach.resume(store.device, now)
+                "break" -> FocusCoach.takeBreak(store.device, 5, now)
+                "complete" -> FocusCoach.complete(store.state, store.device, now)
+                "cancel" -> FocusCoach.cancel(store.device)
+                else -> "No focus action."
+            }
+            store.device.normalize()
+            store.saveDevice()
+            if (action == "complete") store.saveState()
+            msg
+        }
+        addTranscript("Aegis", message, UiStyle.TEXT)
+        setStatus(message)
+        lastSpokenReply = conversationSpeech(message)
+        speakConversation(lastSpokenReply)
+        if (action == "complete") app.rescheduleAll()
+        else ActivityCheckScheduler.schedule(this)
+        renderCurrentTab()
     }
 
     // ------------------------------------------------------------------ Tasks tab
@@ -1022,11 +1191,45 @@ class MainActivity : Activity() {
         }
 
         val outcome = app.withState { store ->
-            val result = conversation.execute(store.state, parsed, now, source)
+            val result = if (parsed.intent == CommandIntent.START_FOCUS || parsed.intent == CommandIntent.TAKE_BREAK)
+                executeFocusIntentLocked(store, parsed, now)
+            else conversation.execute(store.state, parsed, now, source)
             if (result.success && !result.needsChoice && !result.needsConfirmation) store.saveState()
             result
         }
         resolveOutcome(outcome, source, fromVoice)
+    }
+
+    private fun executeFocusIntentLocked(store: LocalStore, cmd: ParsedCommand, now: Long): CommandOutcome {
+        if (cmd.reviewProposal) {
+            val message = if (cmd.intent == CommandIntent.START_FOCUS) {
+                val planned = FocusCoach.clampFocusMinutes(cmd.minutes)
+                val label = if (cmd.title.isBlank()) "" else " on '${cmd.title.trim()}'"
+                "Start a $planned-minute focus session$label?"
+            } else "Take a ${FocusCoach.clampBreakMinutes(cmd.minutes)}-minute break?"
+            return CommandOutcome().apply {
+                needsConfirmation = true
+                pending = cmd
+                this.message = message
+            }
+        }
+        if (cmd.intent == CommandIntent.START_FOCUS) {
+            var title = cmd.title.trim()
+            var taskId = ""
+            if (title.isNotEmpty()) {
+                val matches = CommandProcessor.findOpenTaskMatches(store.state, title)
+                val normalized = CommandProcessor.normalizeQuery(title)
+                val exact = matches.firstOrNull { CommandProcessor.normalizeQuery(it.title) == normalized }
+                if (exact != null) { taskId = exact.id; title = exact.title }
+                else if (matches.size == 1) { taskId = matches[0].id; title = matches[0].title }
+            }
+            val message = FocusCoach.start(store.device, title, taskId, cmd.minutes, now)
+            store.saveDevice()
+            return CommandProcessor.success(message)
+        }
+        val message = FocusCoach.takeBreak(store.device, cmd.minutes, now)
+        store.saveDevice()
+        return CommandProcessor.success(message)
     }
 
     private fun resolveOutcome(outcome: CommandOutcome, source: String, fromVoice: Boolean) {
@@ -1062,7 +1265,11 @@ class MainActivity : Activity() {
                 .setPositiveButton("Confirm") { _, _ ->
                     if (turn != conversationTurn) return@setPositiveButton
                     val finalOutcome = app.withState { store ->
-                        val res = CommandProcessor.confirm(store.state, outcome.pending!!, true, TimeUtil.now(), source)
+                        val pending = outcome.pending!!
+                        val res = if (pending.intent == CommandIntent.START_FOCUS || pending.intent == CommandIntent.TAKE_BREAK) {
+                            pending.reviewProposal = false
+                            executeFocusIntentLocked(store, pending, TimeUtil.now())
+                        } else CommandProcessor.confirm(store.state, pending, true, TimeUtil.now(), source)
                         store.saveState()
                         res
                     }
@@ -1089,17 +1296,25 @@ class MainActivity : Activity() {
     private fun conversationSpeech(message: String): String =
         message.replace("• ", "").replace(" — ", ", ").replace("–", " to ").replace("**", "")
 
+    private fun copySecrets(store: LocalStore): LocalSecrets = LocalSecrets().apply {
+        llmApiKey = store.secrets.llmApiKey
+        transcriptionApiKey = store.secrets.transcriptionApiKey
+    }
+
     private fun speakConversation(text: String) {
-        if (recognizer == null && remoteSpeech == null) speech.speak(text, app.withState { it.device.copy() }, userInitiated = true)
+        if (recognizer == null && remoteSpeech == null) {
+            val (device, secrets) = app.withState { it.device.copy() to copySecrets(it) }
+            speech.speak(text, device, userInitiated = true, secrets = secrets)
+        }
     }
 
     private fun showBriefing(kind: BriefingKind) {
-        val (briefing, device) = app.withState { store ->
-            BriefingEngine.generate(store.state, TimeUtil.now(), kind) to store.device.copy()
+        val (briefing, device, secrets) = app.withState { store ->
+            Triple(BriefingEngine.generate(store.state, TimeUtil.now(), kind), store.device.copy(), copySecrets(store))
         }
         addTranscript("Aegis — ${briefing.title}", briefing.text, UiStyle.PRIMARY)
         setStatus("${briefing.title} ready.")
-        speech.speak(briefing.spoken, device, userInitiated = true)
+        speech.speak(briefing.spoken, device, userInitiated = true, secrets = secrets)
         renderCurrentTab()
     }
 
@@ -1117,7 +1332,8 @@ class MainActivity : Activity() {
 
     private fun localFastPath(parsed: ParsedCommand, text: String): Boolean =
         parsed.intent in setOf(CommandIntent.HELP, CommandIntent.PAUSE, CommandIntent.COUNCIL, CommandIntent.RECALL,
-            CommandIntent.LIST_TASKS, CommandIntent.AGENDA, CommandIntent.FOCUS) ||
+            CommandIntent.LIST_TASKS, CommandIntent.AGENDA, CommandIntent.FOCUS, CommandIntent.START_FOCUS,
+            CommandIntent.TAKE_BREAK) ||
             parsed.intent == CommandIntent.CONVERSATION && parsed.range in setOf("greeting", "clarify", "move") ||
             text.startsWith("add task ")
 
@@ -1126,8 +1342,8 @@ class MainActivity : Activity() {
         val turn = conversationTurn
         val followUp = fromVoice && followUpArmed
         if (followUp) followUpArmed = false
-        val settings = app.withState { it.device.copy() }
-        speech.speak(text, settings, userInitiated = true, onSpoken = if (!followUp) null else { {
+        val (settings, secrets) = app.withState { it.device.copy() to copySecrets(it) }
+        speech.speak(text, settings, userInitiated = true, secrets = secrets, onSpoken = if (!followUp) null else { {
             runOnUiThread {
                 if (!isDestroyed && hasWindowFocus() && turn == conversationTurn && settings.followUpSeconds >= 4)
                     startVoiceCapture(followUp = true)
@@ -1137,20 +1353,27 @@ class MainActivity : Activity() {
 
     private fun askAi(question: String, speakReply: Boolean, offlineText: String? = null) {
         val turn = ++conversationTurn
-        val (llm, settings) = app.withState { store ->
-            LlmClient(store.device.llmBaseUrl, store.device.llmModel, store.secrets.llmApiKey) to store.device.copy()
+        val (settings, secrets) = app.withState { store ->
+            val dev = store.device.copy()
+            val sec = LocalSecrets().apply {
+                llmApiKey = store.secrets.llmApiKey
+                transcriptionApiKey = store.secrets.transcriptionApiKey
+            }
+            dev to sec
         }
-        if (!settings.llmEnabled || !llm.isConfigured) {
+        val primary = AiRouter.primaryClient(settings, secrets)
+        val fallbackReady = AiRouter.hasFallback(settings) && AiProviders.isLoopbackUrl(settings.llmFallbackBaseUrl)
+        if (!settings.llmEnabled || (!primary.isConfigured && !fallbackReady)) {
             showAiUnavailable("Set an AI endpoint and model in Settings.", speakReply, offlineText)
             return
         }
         val snapshot = app.snapshotState()
         val history = dialogueHistory.toList()
-        setStatus("Asking " + llm.modelName + "…")
+        setStatus("Asking " + (if (primary.isConfigured) primary.modelName else settings.llmFallbackModel) + "…")
         dialogueWorker.execute {
             val started = android.os.SystemClock.elapsedRealtime()
             val result = runCatching {
-                llm.converse(snapshot, settings, question, history, reserve = {
+                AiRouter.converse(snapshot, settings, secrets, question, history, reserve = {
                     app.withState { store ->
                         if (turn != conversationTurn || !store.device.llmEnabled || !AiAssistance.reserveRequest(store.device, TimeUtil.now())) false
                         else { store.saveDevice(); true }
@@ -1164,17 +1387,25 @@ class MainActivity : Activity() {
                 reasoningMs = android.os.SystemClock.elapsedRealtime() - started
                 result.onSuccess { reply ->
                     voiceTools = reply.tools
+                    if (reply.usedFallback && reply.fallbackNotice.isNotBlank())
+                        addTranscript("Aegis", reply.fallbackNotice, UiStyle.MUTED)
                     val proposal = reply.proposal
                     if (proposal == null) {
                         rememberDialogue(settings, question, reply.text)
                         addTranscript("Aegis (AI)", reply.text, UiStyle.SUCCESS)
-                        setStatus("AI reply received.")
+                        setStatus(if (reply.usedFallback && reply.fallbackNotice.isNotBlank()) reply.fallbackNotice else "AI reply received.")
                         lastSpokenReply = conversationSpeech(reply.text)
                         if (speakReply) speakReply(lastSpokenReply, true)
                         renderCurrentTab()
                     } else {
                         voiceIntent = proposal.intent.name
-                        val outcome = app.withState { conversation.execute(it.state, proposal, TimeUtil.now(), "ai") }
+                        val outcome = app.withState { store ->
+                            val out = if (proposal.intent == CommandIntent.START_FOCUS || proposal.intent == CommandIntent.TAKE_BREAK)
+                                executeFocusIntentLocked(store, proposal, TimeUtil.now())
+                            else conversation.execute(store.state, proposal, TimeUtil.now(), "ai")
+                            if (out.success && !out.needsChoice && !out.needsConfirmation) store.saveState()
+                            out
+                        }
                         rememberDialogue(settings, question, "Aegis processed a proposed action locally.")
                         resolveOutcome(outcome, "ai", speakReply)
                     }
@@ -1198,9 +1429,15 @@ class MainActivity : Activity() {
         if (offlineText != null) {
             val now = TimeUtil.now()
             val fallback = conversation.parse(offlineText, now)
-            if (localFastPath(fallback, "") || fallback.intent in setOf(CommandIntent.CONVERSATION, CommandIntent.BRIEFING)) {
-                val response = app.withState { conversation.execute(it.state, fallback, now, "offline") }
-                presentOutcome(response, fromVoice)
+            if (fallback.intent != CommandIntent.UNKNOWN) {
+                val response = app.withState { store ->
+                    val local = if (fallback.intent == CommandIntent.START_FOCUS || fallback.intent == CommandIntent.TAKE_BREAK)
+                        executeFocusIntentLocked(store, fallback, now)
+                    else conversation.execute(store.state, fallback, now, "offline")
+                    if (local.success && !local.needsChoice && !local.needsConfirmation) store.saveState()
+                    local
+                }
+                resolveOutcome(response, "offline", fromVoice)
                 return
             }
         }

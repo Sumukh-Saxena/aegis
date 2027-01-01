@@ -222,4 +222,5 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
 }
 
 internal data class DialogueMessage(val role: String, val text: String)
-internal data class DialogueReply(val text: String, val tools: String, val proposal: ParsedCommand? = null)
+internal data class DialogueReply(val text: String, val tools: String, val proposal: ParsedCommand? = null,
+    val usedFallback: Boolean = false, val provider: String = "", val fallbackNotice: String = "")

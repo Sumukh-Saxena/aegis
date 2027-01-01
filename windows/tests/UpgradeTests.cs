@@ -8,6 +8,20 @@ namespace Aegis.Windows.Tests
     {
         private static void RunUpgradeTests(long now)
         {
+            AegisState focusState = NewState();
+            DeviceSettings focusDevice = new DeviceSettings();
+            FocusCoach.Start(focusDevice, "", "", 5, now);
+            FocusCoach.TakeBreak(focusDevice, 2, now + 60000);
+            AssertEqual("break", FocusCoach.Status(focusDevice, now + 180000).State, "focus status is read-only");
+            AssertEqual(true, FocusCoach.AutoResumeIfBreakEnded(focusDevice, now + 180000), "untitled focus resumes after a break");
+            AssertEqual(60000L, FocusCoach.ElapsedMs(focusDevice, now + 180000), "break does not add focus time");
+            AssertEqual(true, FocusCoach.OverrunCheck(focusState, focusDevice, now + 480000) != null, "focus overrun appears after work exceeds the plan");
+            AssertEqual(true, FocusCoach.OverrunCheck(focusState, focusDevice, now + 480000) == null, "focus overrun alerts once");
+            FocusCoach.Complete(focusState, focusDevice, now + 480000);
+            FocusCoach.Complete(focusState, focusDevice, now + 480000);
+            AssertEqual(1, focusState.WorkLogs.Count, "focus completion logs only once");
+            AssertEqual(6, focusState.WorkLogs[0].Minutes, "focus log counts only work");
+
             // ---------- 1. RecurrenceEngine: independent materialization & duplicate prevention ----------
             AegisState recState = NewState();
             RecurringSeries series = new RecurringSeries

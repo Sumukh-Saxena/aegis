@@ -1,6 +1,9 @@
 using System;
+using System.IO;
 using System.Linq;
+using System.Media;
 using System.Speech.Synthesis;
+using System.Threading;
 
 namespace Aegis.Windows
 {
@@ -15,6 +18,10 @@ namespace Aegis.Windows
         private SpeechSynthesizer _synthesizer;
         private Prompt _prompt;
         private Action _onDone;
+        private int _generation;
+        private CancellationTokenSource _cloudCancellation;
+        private SoundPlayer _player;
+        private MemoryStream _playerStream;
 
         public static string[] InstalledVoices()
         {
@@ -31,15 +38,99 @@ namespace Aegis.Windows
 
         public void Speak(string message, DeviceSettings settings, Action onDone = null)
         {
+            Speak(message, settings, null, onDone);
+        }
+
+        public void Speak(string message, DeviceSettings settings, LocalSecrets secrets, Action onDone = null)
+        {
             if (String.IsNullOrWhiteSpace(message) || settings == null || settings.Volume <= 0)
                 return;
             string text = ApplyStyle(message, settings.CommunicationStyle);
             if (String.IsNullOrWhiteSpace(text))
                 return;
+            bool cloud = settings.UseCloudTts && GroqSpeech.IsEndpoint(settings.TtsBaseUrl)
+                && !String.IsNullOrWhiteSpace(settings.TtsModel)
+                && GroqSpeech.ResolveKey(secrets).Length > 0;
+            if (!cloud)
+            {
+                SpeakNative(text, settings, onDone);
+                return;
+            }
+            DeviceSettings settingsCopy = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(settings));
+            LocalSecrets secretsCopy = new LocalSecrets
+            {
+                LlmApiKey = secrets == null ? "" : (secrets.LlmApiKey ?? ""),
+                TranscriptionApiKey = secrets == null ? "" : (secrets.TranscriptionApiKey ?? "")
+            };
+            CancellationTokenSource cancellation = new CancellationTokenSource();
+            int generation;
+            lock (_gate)
+            {
+                generation = ++_generation;
+                CancelCloudLocked();
+                CancelSapiLocked();
+                _cloudCancellation = cancellation;
+            }
+            CancellationToken token = cancellation.Token;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    byte[] wav = GroqSpeech.Synthesize(settingsCopy, secretsCopy, text, token);
+                    if (token.IsCancellationRequested) return;
+                    SoundPlayer player;
+                    MemoryStream stream;
+                    lock (_gate)
+                    {
+                        if (generation != _generation || token.IsCancellationRequested) return;
+                        stream = new MemoryStream(wav);
+                        player = new SoundPlayer(stream);
+                        _player = player;
+                        _playerStream = stream;
+                    }
+                    try { player.PlaySync(); }
+                    catch (Exception) { }
+                    bool current;
+                    lock (_gate)
+                    {
+                        if (_player == player)
+                        {
+                            try { player.Dispose(); } catch (Exception) { }
+                            _player = null;
+                        }
+                        if (_playerStream == stream)
+                        {
+                            try { stream.Dispose(); } catch (Exception) { }
+                            _playerStream = null;
+                        }
+                        current = generation == _generation && !token.IsCancellationRequested;
+                        if (current) _cloudCancellation = null;
+                    }
+                    if (current && onDone != null) onDone();
+                }
+                catch (Exception)
+                {
+                    if (token.IsCancellationRequested) return;
+                    lock (_gate)
+                    {
+                        if (generation != _generation) return;
+                        if (_cloudCancellation == cancellation) _cloudCancellation = null;
+                    }
+                    // Any cloud voice failure falls back to the native installed voice.
+                    try { SpeakNative(text, settingsCopy, onDone); }
+                    catch (Exception) { }
+                }
+            });
+        }
+
+        private void SpeakNative(string text, DeviceSettings settings, Action onDone)
+        {
             lock (_gate)
             {
                 try
                 {
+                    _generation++;
+                    CancelCloudLocked();
                     SpeechSynthesizer synthesizer = EnsureSynthesizer();
                     SelectVoiceSafe(synthesizer, settings.VoiceName);
                     synthesizer.Rate = Math.Max(-10, Math.Min(10, settings.SpeakingRate));
@@ -59,21 +150,46 @@ namespace Aegis.Windows
             }
         }
 
+        private void CancelSapiLocked()
+        {
+            _prompt = null;
+            _onDone = null;
+            if (_synthesizer == null) return;
+            try { _synthesizer.SpeakAsyncCancelAll(); }
+            catch (Exception) { DisposeSynthesizer(); }
+        }
+
+        private void CancelCloudLocked()
+        {
+            if (_cloudCancellation != null)
+            {
+                try { _cloudCancellation.Cancel(); } catch (Exception) { }
+                _cloudCancellation = null;
+            }
+            if (_player != null)
+            {
+                try { _player.Stop(); } catch (Exception) { }
+            }
+        }
+
         public void Stop()
         {
             lock (_gate)
             {
-                _prompt = null;
-                _onDone = null;
-                if (_synthesizer == null) return;
-                try { _synthesizer.SpeakAsyncCancelAll(); }
-                catch (Exception) { DisposeSynthesizer(); }
+                _generation++;
+                CancelCloudLocked();
+                CancelSapiLocked();
             }
         }
 
         public void Dispose()
         {
-            lock (_gate) { DisposeSynthesizer(); }
+            lock (_gate)
+            {
+                _generation++;
+                CancelCloudLocked();
+                DisposeSynthesizer();
+            }
         }
 
         private SpeechSynthesizer EnsureSynthesizer()

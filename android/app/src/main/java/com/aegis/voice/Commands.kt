@@ -71,6 +71,56 @@ object CommandProcessor {
             return cmd
         }
 
+        // Local focus sessions and intentional breaks
+        match = Regex("""^(?:start|begin)\s+(?:a\s+)?focus(?:\s+(?:session|timer))?(?:\s+(?<rest>.+))?$""", RegexOption.IGNORE_CASE).matchEntire(clean)
+        if (match != null) {
+            val rest = match.groups["rest"]?.value?.trim() ?: ""
+            var title = ""
+            var minutes = 0
+            if (rest.isNotEmpty()) {
+                if (rest.startsWith("on ", ignoreCase = true)) {
+                    val body = rest.substring(3).trim()
+                    val trailing = Regex("""^(?<title>.+?)\s+for\s+(?<dur>.+)$""", RegexOption.IGNORE_CASE).matchEntire(body)
+                    val parsedMinutes = trailing?.groups?.get("dur")?.value?.let { DateParser.tryParseDuration(it) }
+                    if (trailing != null && parsedMinutes != null) {
+                        minutes = parsedMinutes
+                        title = trailing.groups["title"]!!.value.trim()
+                    } else title = body
+                } else if (Regex("""^for\s+""", RegexOption.IGNORE_CASE).containsMatchIn(rest)) {
+                    val parsedMinutes = DateParser.tryParseDuration(Regex("""^for\s+""", RegexOption.IGNORE_CASE).replace(rest, ""))
+                    if (parsedMinutes == null) {
+                        cmd.hint = "Say how long to focus, for example: start focus for 25 minutes."
+                        return cmd
+                    }
+                    minutes = parsedMinutes
+                } else {
+                    val parsedMinutes = DateParser.tryParseDuration(rest)
+                    if (parsedMinutes != null) minutes = parsedMinutes else title = rest
+                }
+            }
+            cmd.intent = CommandIntent.START_FOCUS
+            cmd.title = title
+            cmd.minutes = FocusCoach.clampFocusMinutes(minutes)
+            return cmd
+        }
+        match = Regex("""^(?:take|start|have|need|let'?s\s+take)\s+(?:a\s+)?(?:(?<dur>short|quick|\d+(?:\.\d+)?\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m))\s+)?break$""", RegexOption.IGNORE_CASE).matchEntire(clean)
+        if (match != null) {
+            var minutes = FocusCoach.DEFAULT_BREAK_MINUTES
+            val dur = match.groups["dur"]?.value?.trim()
+            if (!dur.isNullOrEmpty()) {
+                if (!dur.equals("short", true) && !dur.equals("quick", true)) {
+                    val parsedMinutes = DateParser.tryParseDuration(dur)
+                    if (parsedMinutes == null) {
+                        cmd.hint = "Say how long a break you want, for example: take a 10 minute break."
+                        return cmd
+                    }
+                    minutes = parsedMinutes
+                }
+            }
+            cmd.intent = CommandIntent.TAKE_BREAK
+            cmd.minutes = FocusCoach.clampBreakMinutes(minutes)
+            return cmd
+        }
         if (FOCUS_PHRASES.contains(normalized)) { cmd.intent = CommandIntent.FOCUS; return cmd }
         if (LIST_PHRASES.contains(normalized)) { cmd.intent = CommandIntent.LIST_TASKS; return cmd }
 
@@ -540,6 +590,11 @@ object CommandProcessor {
             CommandIntent.RECALL -> applyRecall(state, cmd)
             CommandIntent.BRIEFING -> applyBriefing(state, cmd, now)
             CommandIntent.FOCUS -> applyFocus(state, now)
+            CommandIntent.START_FOCUS -> if (!cmd.reviewProposal) failure("Focus sessions are started by the local app.")
+                else review(cmd, "Start a " + FocusCoach.clampFocusMinutes(cmd.minutes) + "-minute focus session" +
+                    (if (cmd.title.isBlank()) "" else " on '" + cmd.title + "'") + "?")
+            CommandIntent.TAKE_BREAK -> if (!cmd.reviewProposal) failure("Breaks are started by the local app.")
+                else review(cmd, "Take a " + FocusCoach.clampBreakMinutes(cmd.minutes) + "-minute break?")
             CommandIntent.LIST_TASKS -> applyListTasks(state, now)
             CommandIntent.AGENDA -> buildAgenda(state, cmd.range, now)
             CommandIntent.HELP -> success(helpText())

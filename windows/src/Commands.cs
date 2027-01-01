@@ -75,6 +75,58 @@ namespace Aegis.Windows
                 return cmd;
             }
 
+            // Local focus sessions and intentional breaks
+            match = Regex.Match(clean, @"^(?:start|begin)\s+(?:a\s+)?focus(?:\s+(?:session|timer))?(?:\s+(?<rest>.+))?$", Opts);
+            if (match.Success)
+            {
+                string rest = match.Groups["rest"].Success ? match.Groups["rest"].Value.Trim() : "";
+                string title = "";
+                int minutes = 0;
+                if (rest.Length > 0)
+                {
+                    if (rest.StartsWith("on ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string body = rest.Substring(3).Trim();
+                        Match trailing = Regex.Match(body, @"^(?<title>.+?)\s+for\s+(?<dur>.+)$", Opts);
+                        if (trailing.Success && DateParser.TryParseDuration(trailing.Groups["dur"].Value, out minutes))
+                            title = trailing.Groups["title"].Value.Trim();
+                        else
+                            title = body;
+                    }
+                    else if (Regex.IsMatch(rest, @"^for\s+", Opts))
+                    {
+                        if (!DateParser.TryParseDuration(Regex.Replace(rest, @"^for\s+", "", Opts), out minutes))
+                        {
+                            cmd.Hint = "Say how long to focus, for example: start focus for 25 minutes.";
+                            return cmd;
+                        }
+                    }
+                    else if (!DateParser.TryParseDuration(rest, out minutes))
+                        title = rest;
+                }
+                cmd.Intent = CommandIntent.StartFocus;
+                cmd.Title = title;
+                cmd.Minutes = FocusCoach.ClampFocusMinutes(minutes);
+                return cmd;
+            }
+            match = Regex.Match(clean, @"^(?:take|start|have|need|let'?s\s+take)\s+(?:a\s+)?(?:(?<dur>short|quick|\d+(?:\.\d+)?\s*(?:hours?|hrs?|hr|h|minutes?|mins?|min|m))\s+)?break$", Opts);
+            if (match.Success)
+            {
+                int minutes = FocusCoach.DefaultBreakMinutes;
+                if (match.Groups["dur"].Success)
+                {
+                    string dur = match.Groups["dur"].Value.Trim();
+                    if (!dur.Equals("short", StringComparison.OrdinalIgnoreCase) && !dur.Equals("quick", StringComparison.OrdinalIgnoreCase)
+                        && !DateParser.TryParseDuration(dur, out minutes))
+                    {
+                        cmd.Hint = "Say how long a break you want, for example: take a 10 minute break.";
+                        return cmd;
+                    }
+                }
+                cmd.Intent = CommandIntent.TakeBreak;
+                cmd.Minutes = FocusCoach.ClampBreakMinutes(minutes);
+                return cmd;
+            }
             if (FocusPhrases.Contains(normalized))
             {
                 cmd.Intent = CommandIntent.Focus;

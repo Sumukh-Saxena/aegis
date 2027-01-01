@@ -10,6 +10,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Spinner
@@ -19,20 +20,21 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 
 object UiStyle {
-    const val BG = 0xFFF4F6FB.toInt()
-    const val SURFACE = 0xFFFFFFFF.toInt()
-    const val BORDER = 0xFFDDE2EE.toInt()
-    const val PRIMARY = 0xFF2F3E82.toInt()
-    const val PRIMARY_SOFT = 0xFFE8ECF9.toInt()
-    const val TEXT = 0xFF1A2033.toInt()
-    const val MUTED = 0xFF5A637A.toInt()
-    const val SUCCESS = 0xFF166534.toInt()
-    const val SUCCESS_BG = 0xFFE6F4EA.toInt()
-    const val WARN = 0xFF9A5200.toInt()
-    const val WARN_BG = 0xFFFEF3E2.toInt()
-    const val DANGER = 0xFFB42318.toInt()
-    const val DANGER_BG = 0xFFFDECEB.toInt()
-    const val NEUTRAL_BG = 0xFFECEFF6.toInt()
+    // Restrained dark navy / graphite / blue palette. No animated or decorative effects.
+    const val BG = 0xFF0B1220.toInt()
+    const val SURFACE = 0xFF121B2E.toInt()
+    const val BORDER = 0xFF22314C.toInt()
+    const val PRIMARY = 0xFF3B82F6.toInt()
+    const val PRIMARY_SOFT = 0xFF152A4D.toInt()
+    const val TEXT = 0xFFE8EEF8.toInt()
+    const val MUTED = 0xFF95A6C2.toInt()
+    const val SUCCESS = 0xFF5EE39A.toInt()
+    const val SUCCESS_BG = 0xFF103226.toInt()
+    const val WARN = 0xFFF6C453.toInt()
+    const val WARN_BG = 0xFF3A2B0B.toInt()
+    const val DANGER = 0xFFF87171.toInt()
+    const val DANGER_BG = 0xFF3B1717.toInt()
+    const val NEUTRAL_BG = 0xFF172238.toInt()
 
     fun Context.dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
@@ -143,7 +145,17 @@ object UiStyle {
             setSingleLine(singleLine)
             textSize = 14f
             setTextColor(TEXT)
-            setHintTextColor(0xFF8A93A6.toInt())
+            setHintTextColor(0xFF7C8DA8.toInt())
+            background = cardBg(NEUTRAL_BG, BORDER, 6f, context)
+            setPadding(context.dp(8), context.dp(6), context.dp(8), context.dp(6))
+        }
+
+    fun checkBox(context: Context, label: String, checked: Boolean = false): CheckBox =
+        CheckBox(context).apply {
+            text = label
+            isChecked = checked
+            setTextColor(TEXT)
+            buttonTintList = android.content.res.ColorStateList.valueOf(PRIMARY)
         }
 
     fun spinner(context: Context, items: List<String>, selectedIndex: Int = 0): Spinner =

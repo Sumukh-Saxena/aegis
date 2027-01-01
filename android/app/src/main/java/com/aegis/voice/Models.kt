@@ -377,6 +377,38 @@ class DeviceSettings {
     var lastActivitySampleAt: Long = 0L
     var lastSyncAt: Long = 0L
     var lastGoogleSyncAt: Long = 0L
+    var useCloudTts: Boolean = false
+    var ttsBaseUrl: String = "https://api.groq.com/openai/v1/audio/speech"
+    var ttsModel: String = "canopylabs/orpheus-v1-english"
+    var ttsVoice: String = "troy"
+    var llmFallbackEnabled: Boolean = true
+    var llmFallbackBaseUrl: String = "http://localhost:11434/v1"
+    var llmFallbackModel: String = "qwen3:4b"
+    var focusState: String = "idle"
+    var focusTaskId: String = ""
+    var focusTaskTitle: String = ""
+    var focusPlannedMinutes: Int = 25
+    var focusStartedAt: Long = 0L
+    var focusElapsedMs: Long = 0L
+    var focusSegmentStartedAt: Long = 0L
+    var breakStartedAt: Long = 0L
+    var breakUntil: Long = 0L
+    var focusOverrunAlertMinutes: Int = 0
+    var weeklyFocusGoalMinutes: Int = 600
+    var distractionInterventionsEnabled: Boolean = true
+    var distractionStage1Minutes: Int = 3
+    var distractionStage2Minutes: Int = 8
+    var distractionStage3Minutes: Int = 15
+    var distractionStage4Minutes: Int = 25
+    var distractionRestrictionEnabled: Boolean = false
+    var allowEducationalContent: Boolean = true
+    var allowEssentialCommunication: Boolean = true
+    var recreationUntil: Long = 0L
+    var lastDistractionAlertAt: Long = 0L
+    var distractionStage: Int = 0
+    var lastDistractionApp: String = ""
+    var onboardingCompleted: Boolean = false
+    var onboardingVersion: Int = 0
 
     fun normalize() {
         if (deviceId.isEmpty()) deviceId = newId()
@@ -393,6 +425,27 @@ class DeviceSettings {
         if (googleSyncIntervalMinutes < 5) googleSyncIntervalMinutes = 30
         if (syncIntervalMinutes < 1) syncIntervalMinutes = 5
         if (syncPort <= 0 || syncPort > 65535) syncPort = 8765
+        if (ttsBaseUrl.isEmpty()) ttsBaseUrl = "https://api.groq.com/openai/v1/audio/speech"
+        if (ttsModel.isEmpty()) ttsModel = "canopylabs/orpheus-v1-english"
+        if (ttsVoice.isEmpty()) ttsVoice = "troy"
+        if (llmFallbackBaseUrl.isEmpty()) llmFallbackBaseUrl = "http://localhost:11434/v1"
+        if (llmFallbackModel.isEmpty()) llmFallbackModel = "qwen3:4b"
+        if (focusState !in setOf("idle", "active", "paused", "break")) focusState = "idle"
+        if (focusPlannedMinutes !in 5..240) focusPlannedMinutes = 25
+        if (focusStartedAt < 0) focusStartedAt = 0L
+        if (focusElapsedMs < 0) focusElapsedMs = 0L
+        if (focusSegmentStartedAt < 0) focusSegmentStartedAt = 0L
+        if (breakStartedAt < 0) breakStartedAt = 0L
+        if (breakUntil < 0) breakUntil = 0L
+        if (focusOverrunAlertMinutes < 0) focusOverrunAlertMinutes = 0
+        if (weeklyFocusGoalMinutes <= 0) weeklyFocusGoalMinutes = 600
+        if (distractionStage1Minutes < 1) distractionStage1Minutes = 3
+        if (distractionStage2Minutes <= distractionStage1Minutes) distractionStage2Minutes = distractionStage1Minutes + 1
+        if (distractionStage3Minutes <= distractionStage2Minutes) distractionStage3Minutes = distractionStage2Minutes + 1
+        if (distractionStage4Minutes <= distractionStage3Minutes) distractionStage4Minutes = distractionStage3Minutes + 1
+        if (distractionStage !in 0..4) distractionStage = 0
+        if (recreationUntil < 0) recreationUntil = 0L
+        if (lastDistractionAlertAt < 0) lastDistractionAlertAt = 0L
     }
 
     fun copy(): DeviceSettings = StateJson.deviceFromJson(StateJson.deviceToJson(this).toString())

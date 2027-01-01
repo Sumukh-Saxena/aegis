@@ -21,7 +21,8 @@ $coreNames = @(
     'Models.cs', 'TimeUtil.cs', 'LegacyModels.cs', 'LocalStore.cs', 'Sync.cs', 'Engine.cs', 'Behavior.cs',
     'Recurrence.cs', 'Adaptive.cs', 'Simulation.cs', 'Secretary.cs',
     'Briefing.cs', 'CommandModels.cs', 'DateParser.cs', 'Commands.cs', 'CommandsExecute.cs', 'CommandsApply.cs',
-    'Council.cs', 'Conversation.cs', 'Transcription.cs', 'DialogueTools.cs', 'AiAssistance.cs', 'Llm.cs', 'Import.cs', 'Activity.cs'
+    'Council.cs', 'Conversation.cs', 'Transcription.cs', 'DialogueTools.cs', 'AiAssistance.cs', 'Llm.cs', 'Import.cs', 'Activity.cs',
+    'Providers.cs', 'Coach.cs'
 )
 $coreFiles = $coreNames | ForEach-Object { Join-Path $source $_ }
 

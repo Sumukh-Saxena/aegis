@@ -105,3 +105,11 @@ Last updated: 2026-12-31 (session 4 — Reliability, Intelligence & Autonomy Upg
 - Added a bounded conversational tool loop with native function calling and structured JSON, category permissions, opt-in history, and confirmation previews backed by the existing local engines. Added transcript correction, voice diagnostics, and optional one-shot follow-up capture.
 - Verified 537 Windows core checks and 42 Android unit tests. Local mock providers covered native tool calls, calendar sharing gates, streamed replies, quota backoff, and timeouts. Transcript fixtures covered incomplete and corrected speech, technical vocabulary, and Hinglish payloads. Physical microphones and live hosted credentials were outside this verification.
 - Built the canonical windows/bin/Aegis.exe and the Android debug APK. Installed the Windows file without stopping the existing tray process. Exit Aegis from the tray and relaunch to load this build.
+
+## Voice, intelligence and focus upgrade
+
+- Added Groq setup on Windows and Android with explicit consent for microphone audio and voice transcripts, local Ollama discovery, and native speech fallback. Added validated focus and break proposals to the conversational tool loop.
+- Reworked the home screen around the current recommendation, next commitment, pressing issues, and expandable schedules. Focus sessions preserve time through pauses and breaks and log completed time toward the weekly goal. Overrun warnings identify the nearest upcoming responsibility.
+- Added progressive, opt-in distraction coaching using local Windows activity classification and Android Usage Access. Audio intervention starts at the spoken-warning stage. Android schedules focus alarms independently of activity monitoring. The system may defer inexact alarms and suppress background home-screen launches.
+- Added focus timing regressions on both platforms and a mock Android provider test for quota backoff, local fallback and keeping cloud credentials out of local requests. Physical microphone, live provider and Google OAuth validation require configured accounts and devices.
+- Verification passed all 544 Windows core checks and 43 Android unit tests. Built windows/bin/Aegis.exe and android/app/build/outputs/apk/debug/app-debug.apk. ADB reported no attached Android device.
