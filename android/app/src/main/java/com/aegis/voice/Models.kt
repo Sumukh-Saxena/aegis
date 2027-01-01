@@ -322,6 +322,7 @@ class DeviceSettings {
     var deviceName: String = PlatformDefaults.deviceName
     var voiceName: String = ""
     var speakingRate: Int = 0
+    var speechMuted: Boolean = false
     var volume: Int = 85
     var communicationStyle: String = "Direct"
     var quietStartMinute: Int = 22 * 60

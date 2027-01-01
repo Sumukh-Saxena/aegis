@@ -17,7 +17,7 @@ namespace Aegis.Windows
         private readonly object _gate = new object();
         private SpeechSynthesizer _synthesizer;
         private Prompt _prompt;
-        private Action _onDone;
+        private Action _onDone, _onFailed;
         private int _generation;
         private CancellationTokenSource _cloudCancellation;
         private SoundPlayer _player;
@@ -41,9 +41,9 @@ namespace Aegis.Windows
             Speak(message, settings, null, onDone);
         }
 
-        public void Speak(string message, DeviceSettings settings, LocalSecrets secrets, Action onDone = null)
+        public void Speak(string message, DeviceSettings settings, LocalSecrets secrets, Action onDone = null, Action onFailed = null)
         {
-            if (String.IsNullOrWhiteSpace(message) || settings == null || settings.Volume <= 0)
+            if (String.IsNullOrWhiteSpace(message) || settings == null || settings.SpeechMuted || settings.Volume <= 0)
                 return;
             string text = ApplyStyle(message, settings.CommunicationStyle);
             if (String.IsNullOrWhiteSpace(text))
@@ -53,7 +53,7 @@ namespace Aegis.Windows
                 && GroqSpeech.ResolveKey(secrets).Length > 0;
             if (!cloud)
             {
-                SpeakNative(text, settings, onDone);
+                SpeakNative(text, settings, onDone, onFailed);
                 return;
             }
             DeviceSettings settingsCopy = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(settings));
@@ -72,14 +72,15 @@ namespace Aegis.Windows
                 _cloudCancellation = cancellation;
             }
             CancellationToken token = cancellation.Token;
+            SynchronizationContext playbackContext = SynchronizationContext.Current;
             ThreadPool.QueueUserWorkItem(delegate
             {
+                SoundPlayer player = null;
+                MemoryStream stream = null;
                 try
                 {
                     byte[] wav = GroqSpeech.Synthesize(settingsCopy, secretsCopy, text, token);
-                    if (token.IsCancellationRequested) return;
-                    SoundPlayer player;
-                    MemoryStream stream;
+                    int duration = PreparePlayback(wav, settingsCopy.Volume, settingsCopy.SpeakingRate);
                     lock (_gate)
                     {
                         if (generation != _generation || token.IsCancellationRequested) return;
@@ -87,43 +88,83 @@ namespace Aegis.Windows
                         player = new SoundPlayer(stream);
                         _player = player;
                         _playerStream = stream;
+                        player.Play();
                     }
-                    try { player.PlaySync(); }
-                    catch (Exception) { }
-                    bool current;
+                    if (token.WaitHandle.WaitOne(duration)) return;
                     lock (_gate)
                     {
-                        if (_player == player)
-                        {
-                            try { player.Dispose(); } catch (Exception) { }
-                            _player = null;
-                        }
-                        if (_playerStream == stream)
-                        {
-                            try { stream.Dispose(); } catch (Exception) { }
-                            _playerStream = null;
-                        }
-                        current = generation == _generation && !token.IsCancellationRequested;
-                        if (current) _cloudCancellation = null;
+                        if (generation != _generation) return;
                     }
-                    if (current && onDone != null) onDone();
+                    if (onDone != null) onDone();
                 }
                 catch (Exception)
                 {
                     if (token.IsCancellationRequested) return;
+                    Action fallback = delegate
+                    {
+                        lock (_gate)
+                        {
+                            if (generation != _generation) return;
+                            try { SpeakNative(text, settingsCopy, onDone, onFailed); }
+                            catch (Exception) { if (onFailed != null) onFailed(); }
+                        }
+                    };
+                    if (playbackContext == null) fallback();
+                    else playbackContext.Post(delegate { fallback(); }, null);
+                }
+                finally
+                {
                     lock (_gate)
                     {
-                        if (generation != _generation) return;
                         if (_cloudCancellation == cancellation) _cloudCancellation = null;
+                        if (_player == player) _player = null;
+                        if (_playerStream == stream) _playerStream = null;
+                        if (player != null) player.Dispose();
+                        if (stream != null) stream.Dispose();
+                        cancellation.Dispose();
                     }
-                    // Any cloud voice failure falls back to the native installed voice.
-                    try { SpeakNative(text, settingsCopy, onDone); }
-                    catch (Exception) { }
                 }
             });
         }
 
-        private void SpeakNative(string text, DeviceSettings settings, Action onDone)
+        internal static int PreparePlayback(byte[] wav, int volume, int rate)
+        {
+            const int pcmFormat = 1;
+            int formatOffset = -1, dataOffset = -1, dataLength = 0;
+            for (int offset = 12; offset <= wav.Length - 8;)
+            {
+                int length = BitConverter.ToInt32(wav, offset + 4);
+                if (length < 0 || length > wav.Length - offset - 8)
+                    throw new InvalidDataException("Invalid WAV chunk length.");
+                string tag = System.Text.Encoding.ASCII.GetString(wav, offset, 4);
+                if (tag == "fmt " && length >= 16) formatOffset = offset + 8;
+                if (tag == "data") { dataOffset = offset + 8; dataLength = length; break; }
+                offset += 8 + length + (length & 1);
+            }
+            if (dataOffset < 0 || formatOffset < 0 || BitConverter.ToInt16(wav, formatOffset) != pcmFormat
+                || BitConverter.ToInt16(wav, formatOffset + 14) != 16)
+                throw new InvalidDataException("Cloud speech requires 16-bit PCM WAV.");
+            int sampleRate = BitConverter.ToInt32(wav, formatOffset + 4);
+            int blockAlign = BitConverter.ToInt16(wav, formatOffset + 12);
+            if (sampleRate <= 0 || sampleRate > 192000 || blockAlign < 2 || blockAlign > 16)
+                throw new InvalidDataException("Invalid WAV format.");
+            int adjustedRate = (int)Math.Round(sampleRate * Math.Pow(2, Math.Max(-10, Math.Min(10, rate)) / 20.0));
+            int bytesPerSecond = adjustedRate * blockAlign;
+            Buffer.BlockCopy(BitConverter.GetBytes(adjustedRate), 0, wav, formatOffset + 4, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(bytesPerSecond), 0, wav, formatOffset + 8, 4);
+            if (volume < 100)
+            {
+                for (int index = dataOffset; index + 1 < dataOffset + dataLength; index += 2)
+                {
+                    int sample = BitConverter.ToInt16(wav, index) * Math.Max(0, volume) / 100;
+                    wav[index] = (byte)sample;
+                    wav[index + 1] = (byte)(sample >> 8);
+                }
+            }
+            return (int)Math.Ceiling(dataLength * 1000.0 / bytesPerSecond);
+        }
+
+        private void SpeakNative(string text, DeviceSettings settings, Action onDone, Action onFailed)
         {
             lock (_gate)
             {
@@ -135,15 +176,13 @@ namespace Aegis.Windows
                     SelectVoiceSafe(synthesizer, settings.VoiceName);
                     synthesizer.Rate = Math.Max(-10, Math.Min(10, settings.SpeakingRate));
                     synthesizer.Volume = Math.Max(0, Math.Min(100, settings.Volume));
-                    _prompt = null;
-                    _onDone = null;
-                    synthesizer.SpeakAsyncCancelAll();
+                    CancelSapiLocked();
                     _prompt = synthesizer.SpeakAsync(text);
                     _onDone = onDone;
+                    _onFailed = onFailed;
                 }
                 catch (Exception)
                 {
-                    // A broken voice or audio device must never crash the app. Reset so the next call can retry.
                     DisposeSynthesizer();
                     throw;
                 }
@@ -154,6 +193,7 @@ namespace Aegis.Windows
         {
             _prompt = null;
             _onDone = null;
+            _onFailed = null;
             if (_synthesizer == null) return;
             try { _synthesizer.SpeakAsyncCancelAll(); }
             catch (Exception) { DisposeSynthesizer(); }
@@ -204,9 +244,10 @@ namespace Aegis.Windows
                     lock (_gate)
                     {
                         if (_prompt != args.Prompt) return;
-                        done = args.Cancelled || args.Error != null ? null : _onDone;
+                        done = args.Cancelled ? null : (args.Error == null ? _onDone : _onFailed);
                         _prompt = null;
                         _onDone = null;
+                        _onFailed = null;
                     }
                     if (done != null) done();
                 };

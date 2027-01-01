@@ -40,7 +40,7 @@ namespace Aegis.Windows
             }
             else if (control is TextBox || control is RichTextBox)
             {
-                control.BackColor = Surface;
+                control.BackColor = control is TextBox && ((TextBox)control).BorderStyle == BorderStyle.None ? SurfaceAlt : Surface;
                 control.ForeColor = Text;
             }
             else if (control is ListView)
@@ -57,10 +57,11 @@ namespace Aegis.Windows
             {
                 Button button = (Button)control;
                 button.FlatStyle = FlatStyle.Flat;
-                button.BackColor = PrimarySoft;
-                button.ForeColor = Text;
+                bool accent = button.Tag is Color;
+                button.BackColor = accent ? (Color)button.Tag : PrimarySoft;
+                button.ForeColor = accent ? Bg : Text;
                 button.FlatAppearance.BorderColor = Border;
-                button.FlatAppearance.MouseOverBackColor = SurfaceAlt;
+                button.FlatAppearance.MouseOverBackColor = accent ? Color.FromArgb(127, 230, 240) : SurfaceAlt;
             }
             else if (control is CheckBox || control is RadioButton || control is Label)
             {

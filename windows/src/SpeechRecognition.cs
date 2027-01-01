@@ -99,7 +99,11 @@ namespace Aegis.Windows
     public static class SpeechHardware
     {
         private const int WAVE_MAPPER = -1;
-        private const int CALLBACK_NULL = 0;
+        private const uint CallbackEvent = 0x00050000;
+        private const uint BufferDone = 1;
+        private const int CaptureBufferCount = 4;
+        private const int CaptureBufferBytes = 3200;
+        private const int CaptureStallMs = 2500;
         private const ushort WAVE_FORMAT_PCM = 1;
         private const int SAMPLE_RATE = 16000;
         private const ushort CHANNELS = 1;
@@ -165,9 +169,6 @@ namespace Aegis.Windows
         private static extern uint waveInStart(IntPtr hwi);
 
         [DllImport("winmm.dll")]
-        private static extern uint waveInStop(IntPtr hwi);
-
-        [DllImport("winmm.dll")]
         private static extern uint waveInReset(IntPtr hwi);
 
         [DllImport("winmm.dll")]
@@ -198,7 +199,7 @@ namespace Aegis.Windows
                 if (String.Equals(mic.Name, preferredName.Trim(), StringComparison.OrdinalIgnoreCase))
                     return mic.DeviceIndex;
             }
-            return WAVE_MAPPER;
+            throw new InvalidOperationException("The selected microphone is disconnected. Choose an available device or System default in Voice settings.");
         }
 
         public static bool MeasureLevel(int deviceIndex, int durationMs, out int peakPercent, out int rmsPercent, out string error)
@@ -210,6 +211,7 @@ namespace Aegis.Windows
             if (!CapturePcm(deviceIndex, Math.Max(300, Math.Min(3000, durationMs)), null, null, out pcm, out error))
                 return false;
             ComputeLevels(pcm, out peakPercent, out rmsPercent);
+            Array.Clear(pcm, 0, pcm.Length);
             return true;
         }
 
@@ -228,25 +230,24 @@ namespace Aegis.Windows
                 error = "Could not save recorded audio: " + ex.Message;
                 return false;
             }
+            finally { Array.Clear(pcm, 0, pcm.Length); }
         }
 
-        public static byte[] CaptureVoice(int deviceIndex, int seconds, Func<bool> stopped, Action<int> onLevel)
+        public static byte[] CaptureVoice(int deviceIndex, int seconds, Func<bool> stopped, Action<int> onLevel, Action onStarted = null)
         {
             byte[] pcm;
             string error;
-            bool speech;
-            if (!CapturePcm(deviceIndex, Math.Max(4, Math.Min(45, seconds)) * 1000, stopped, onLevel, out pcm, out error, true))
+            if (!CapturePcm(deviceIndex, Math.Max(4, Math.Min(45, seconds)) * 1000, stopped, onLevel, out pcm, out error, true, onStarted))
                 throw new InvalidOperationException(error);
-            int peak, rms;
-            ComputeLevels(pcm, out peak, out rms);
-            speech = peak >= 3;
-            if (!speech) throw new InvalidOperationException("No speech detected. Check the selected microphone.");
-            using (var stream = new MemoryStream())
+            try
             {
-                WriteWav(stream, pcm);
-                Array.Clear(pcm, 0, pcm.Length);
-                return stream.ToArray();
+                using (var stream = new MemoryStream())
+                {
+                    WriteWav(stream, pcm);
+                    return stream.ToArray();
+                }
             }
+            finally { Array.Clear(pcm, 0, pcm.Length); }
         }
 
         public static byte[] TranscriptionProbe()
@@ -258,109 +259,141 @@ namespace Aegis.Windows
             }
         }
 
-        private static bool CapturePcm(int deviceIndex, int maxDurationMs, Func<bool> stopRequested, Action<int> onLevel, out byte[] pcm, out string error, bool endOnSilence = false)
+        private static void CheckCapture(uint code, string operation)
+        {
+            if (code != 0) throw new InvalidOperationException(operation + " (WinMM " + code + ").");
+        }
+
+        private static bool CapturePcm(int deviceIndex, int maxDurationMs, Func<bool> stopRequested, Action<int> onLevel,
+            out byte[] pcm, out string error, bool endOnSilence = false, Action onStarted = null)
         {
             pcm = new byte[0];
             error = "";
-            WAVEFORMATEX fmt = new WAVEFORMATEX
+            const int byteRate = SAMPLE_RATE * CHANNELS * BITS_PER_SAMPLE / 8;
+            var format = new WAVEFORMATEX
             {
-                wFormatTag = WAVE_FORMAT_PCM,
-                nChannels = CHANNELS,
-                nSamplesPerSec = SAMPLE_RATE,
-                wBitsPerSample = BITS_PER_SAMPLE,
-                nBlockAlign = (ushort)(CHANNELS * BITS_PER_SAMPLE / 8),
-                nAvgBytesPerSec = SAMPLE_RATE * (uint)(CHANNELS * BITS_PER_SAMPLE / 8),
-                cbSize = 0
+                wFormatTag = WAVE_FORMAT_PCM, nChannels = CHANNELS, nSamplesPerSec = SAMPLE_RATE,
+                wBitsPerSample = BITS_PER_SAMPLE, nBlockAlign = CHANNELS * BITS_PER_SAMPLE / 8,
+                nAvgBytesPerSec = byteRate
             };
-
-            IntPtr handle = IntPtr.Zero;
-            uint openRes = waveInOpen(out handle, deviceIndex, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
-            if (openRes != 0 || handle == IntPtr.Zero)
+            var headers = new IntPtr[CaptureBufferCount];
+            var buffers = new IntPtr[CaptureBufferCount];
+            var prepared = new bool[CaptureBufferCount];
+            uint headerSize = (uint)Marshal.SizeOf(typeof(WAVEHDR));
+            var chunk = new byte[CaptureBufferBytes];
+            int maxBytes = maxDurationMs * byteRate / 1000;
+            using (var signal = new AutoResetEvent(false))
+            using (var audio = new MemoryStream(maxBytes))
             {
-                error = "Could not open microphone (winmm code " + openRes + "). Check Windows Microphone Privacy settings and make sure the device is connected.";
-                return false;
-            }
-
-            const int chunkBytes = SAMPLE_RATE * 2 / 10; // 100ms chunks
-            List<byte> all = new List<byte>();
-            IntPtr dataPtr = Marshal.AllocHGlobal(chunkBytes);
-            IntPtr hdrPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WAVEHDR)));
-            try
-            {
-                uint startRes = waveInStart(handle);
-                if (startRes != 0)
+                IntPtr handle = IntPtr.Zero;
+                try
                 {
-                    error = "Could not start microphone capture (winmm code " + startRes + ").";
+                    CheckCapture(waveInOpen(out handle, deviceIndex, ref format, signal.SafeWaitHandle.DangerousGetHandle(),
+                        IntPtr.Zero, CallbackEvent), "Could not open microphone. Check Windows microphone privacy and device availability");
+                    for (int index = 0; index < headers.Length; index++)
+                    {
+                        buffers[index] = Marshal.AllocHGlobal(CaptureBufferBytes);
+                        headers[index] = Marshal.AllocHGlobal((int)headerSize);
+                        Marshal.StructureToPtr(new WAVEHDR { lpData = buffers[index], dwBufferLength = CaptureBufferBytes }, headers[index], false);
+                        CheckCapture(waveInPrepareHeader(handle, headers[index], headerSize), "Could not prepare a microphone buffer");
+                        prepared[index] = true;
+                        CheckCapture(waveInAddBuffer(handle, headers[index], headerSize), "Could not queue a microphone buffer");
+                    }
+                    if (stopRequested != null && stopRequested()) return false;
+                    CheckCapture(waveInStart(handle), "Could not start microphone capture");
+                    if (onStarted != null) onStarted();
+
+                    var clock = Stopwatch.StartNew();
+                    long lastBufferAt = 0;
+                    int next = 0, silenceMs = 0;
+                    double ambient = 200;
+                    bool heard = false, hasSignal = false;
+                    while (audio.Length < maxBytes)
+                    {
+                        if (stopRequested != null && stopRequested()) return false;
+                        var header = (WAVEHDR)Marshal.PtrToStructure(headers[next], typeof(WAVEHDR));
+                        if ((header.dwFlags & BufferDone) == 0)
+                        {
+                            if (clock.ElapsedMilliseconds - lastBufferAt >= CaptureStallMs)
+                                throw new InvalidOperationException("The microphone did not deliver audio for 2.5 seconds. Check its connection and privacy controls.");
+                            signal.WaitOne(50);
+                            continue;
+                        }
+                        int count = (int)Math.Min(Math.Min(header.dwBytesRecorded, (uint)CaptureBufferBytes), maxBytes - audio.Length) & ~1;
+                        if (count > 0) Marshal.Copy(buffers[next], chunk, 0, count);
+                        CheckCapture(waveInAddBuffer(handle, headers[next], headerSize), "Could not recycle a microphone buffer");
+                        next = (next + 1) % headers.Length;
+                        if (count == 0)
+                        {
+                            if (clock.ElapsedMilliseconds - lastBufferAt >= CaptureStallMs)
+                                throw new InvalidOperationException("The microphone returned empty buffers.");
+                            signal.WaitOne(20);
+                            continue;
+                        }
+                        lastBufferAt = clock.ElapsedMilliseconds;
+                        audio.Write(chunk, 0, count);
+                        if (endOnSilence || onLevel != null)
+                        {
+                            int peak;
+                            double rms;
+                            MeasureSamples(chunk, count, out peak, out rms);
+                            if (onLevel != null) onLevel((int)Math.Round(peak / 327.68));
+                            hasSignal |= peak > 0;
+                            ambient = Math.Min(ambient, rms);
+                            if (rms >= Math.Max(160, ambient * 2.5))
+                            {
+                                heard = true;
+                                silenceMs = 0;
+                            }
+                            else silenceMs += count * 1000 / byteRate;
+                            if (endOnSilence && heard && silenceMs >= 1500) break;
+                            if (endOnSilence && !hasSignal && silenceMs >= 5000) break;
+                        }
+                    }
+                    if (endOnSilence && !hasSignal)
+                        throw new InvalidOperationException("The microphone delivered only silence. Check its input level or select another device.");
+                    pcm = audio.ToArray();
+                    return true;
+                }
+                catch (Exception exception)
+                {
+                    error = "Microphone capture failed: " + exception.Message;
                     return false;
                 }
-
-                int elapsed = 0, lastSpeech = 0;
-                bool heard = false;
-                while (elapsed < maxDurationMs)
+                finally
                 {
-                    if (stopRequested != null && stopRequested()) break;
-                    WAVEHDR hdr = new WAVEHDR { lpData = dataPtr, dwBufferLength = chunkBytes };
-                    Marshal.StructureToPtr(hdr, hdrPtr, false);
-                    uint prep = waveInPrepareHeader(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
-                    if (prep != 0)
-                    {
-                        error = "Audio buffer prepare failed (code " + prep + ").";
-                        return false;
-                    }
-                    uint queued = waveInAddBuffer(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
-                    if (queued != 0)
-                    {
-                        waveInUnprepareHeader(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
-                        error = "Could not queue microphone buffer (code " + queued + ").";
-                        return false;
-                    }
-                    int waited = 0;
-                    while (waited < 160)
-                    {
-                        Thread.Sleep(20);
-                        waited += 20;
-                        WAVEHDR check = (WAVEHDR)Marshal.PtrToStructure(hdrPtr, typeof(WAVEHDR));
-                        if ((check.dwFlags & 1) != 0) break; // WHDR_DONE
-                    }
-                    WAVEHDR done = (WAVEHDR)Marshal.PtrToStructure(hdrPtr, typeof(WAVEHDR));
-                    if ((done.dwFlags & 1) == 0)
+                    if (handle != IntPtr.Zero)
                     {
                         waveInReset(handle);
-                        waveInUnprepareHeader(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
-                        error = "The microphone stopped delivering audio.";
-                        return false;
+                        for (int index = 0; index < headers.Length; index++)
+                            if (prepared[index] && waveInUnprepareHeader(handle, headers[index], headerSize) == 0)
+                                prepared[index] = false;
+                        // A driver still holding a prepared header must never receive freed memory.
+                        if (waveInClose(handle) == 0) Array.Clear(prepared, 0, prepared.Length);
                     }
-                    waveInUnprepareHeader(handle, hdrPtr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
-                    int recorded = (int)Math.Min(done.dwBytesRecorded, (uint)chunkBytes);
-                    if (recorded > 0)
+                    for (int index = 0; index < headers.Length; index++)
                     {
-                        byte[] chunk = new byte[recorded];
-                        Marshal.Copy(dataPtr, chunk, 0, recorded);
-                        all.AddRange(chunk);
-                        int peak, rms;
-                        ComputeLevels(chunk, out peak, out rms);
-                        if (onLevel != null) onLevel(peak);
-                        if (rms >= 2) { heard = true; lastSpeech = elapsed; }
+                        if (prepared[index]) continue;
+                        if (headers[index] != IntPtr.Zero) Marshal.FreeHGlobal(headers[index]);
+                        if (buffers[index] != IntPtr.Zero) Marshal.FreeHGlobal(buffers[index]);
                     }
-                    elapsed += 100;
-                    if (endOnSilence && heard && elapsed - lastSpeech >= 1500) break;
+                    Array.Clear(chunk, 0, chunk.Length);
+                    Array.Clear(audio.GetBuffer(), 0, (int)audio.Length);
                 }
-                waveInStop(handle);
-                waveInReset(handle);
-                pcm = all.ToArray();
-                return true;
             }
-            catch (Exception ex)
+        }
+
+        private static void MeasureSamples(byte[] pcm, int count, out int peak, out double rms)
+        {
+            peak = 0;
+            double squares = 0;
+            for (int index = 0; index < count; index += 2)
             {
-                error = "Microphone capture failed: " + ex.Message;
-                return false;
+                int sample = Math.Abs((int)BitConverter.ToInt16(pcm, index));
+                peak = Math.Max(peak, sample);
+                squares += (double)sample * sample;
             }
-            finally
-            {
-                try { waveInClose(handle); } catch { }
-                Marshal.FreeHGlobal(hdrPtr);
-                Marshal.FreeHGlobal(dataPtr);
-            }
+            rms = count > 0 ? Math.Sqrt(squares / (count / 2)) : 0;
         }
 
         private static void ComputeLevels(byte[] pcm, out int peakPercent, out int rmsPercent)
@@ -368,17 +401,9 @@ namespace Aegis.Windows
             peakPercent = 0;
             rmsPercent = 0;
             if (pcm == null || pcm.Length < 2) return;
-            int samples = pcm.Length / 2;
-            int maxAbs = 0;
-            double sumSq = 0.0;
-            for (int i = 0; i < samples; i++)
-            {
-                short sample = BitConverter.ToInt16(pcm, i * 2);
-                int abs = sample == short.MinValue ? 32768 : Math.Abs((int)sample);
-                if (abs > maxAbs) maxAbs = abs;
-                sumSq += (double)abs * abs;
-            }
-            double rms = Math.Sqrt(sumSq / samples);
+            int maxAbs;
+            double rms;
+            MeasureSamples(pcm, pcm.Length & ~1, out maxAbs, out rms);
             peakPercent = Math.Min(100, (int)Math.Round(maxAbs / 327.67));
             rmsPercent = Math.Min(100, (int)Math.Round(rms / 327.67));
         }
@@ -770,7 +795,7 @@ namespace Aegis.Windows
                 try
                 {
                     int deviceIndex = SpeechHardware.ResolveDeviceIndex(settings.SpeechMicrophoneName);
-                    if (onStatus != null) onStatus("Recording locally with Whisper (" + lang + "). Press Push to talk to cancel.");
+                    if (onStatus != null) onStatus("Listening · local Whisper (" + lang + ")");
                     string recErr;
                     if (!SpeechHardware.RecordWav(wavPath, deviceIndex, Math.Max(4, Math.Min(20, settings.RecordingSeconds)) * 1000, () => _stopRequested, onLevel, out recErr))
                     {
@@ -782,7 +807,7 @@ namespace Aegis.Windows
                         return;
                     }
                     if (_stopRequested) return;
-                    if (onStatus != null) onStatus("Transcribing locally with Whisper…");
+                    if (onStatus != null) onStatus("Thinking · transcribing locally");
                     ProcessStartInfo psi = new ProcessStartInfo
                     {
                         FileName = exe,

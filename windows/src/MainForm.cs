@@ -34,7 +34,8 @@ namespace Aegis.Windows
 
         // Now tab
         private Label _focusLabel;
-        private Label _focusDetailLabel, _focusCountdown, _nextTitle, _nextDetail, _timeline, _weeklyCapacity, _warnings;
+        private Label _focusDetailLabel, _focusCountdown, _nextTitle, _nextCountdown, _nextDetail, _timeline, _weeklyCapacity, _warnings;
+        private NowItem _nextCommitment;
         private Button _focusStartButton;
         private Button _focusPauseButton, _focusResumeButton, _focusCompleteButton;
         private Button _todayToggleButton, _weekToggleButton;
@@ -42,7 +43,7 @@ namespace Aegis.Windows
         private RichTextBox _transcript;
         private TextBox _input;
         private StatusStrip _statusStrip;
-        private ToolStripStatusLabel _statusLabel;
+        private ToolStripStatusLabel _statusLabel, _phaseLabel;
 
         // Tasks tab
         private ListView _taskList;
@@ -113,6 +114,7 @@ namespace Aegis.Windows
             Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
             Microsoft.Win32.SystemEvents.TimeChanged += OnSystemTimeChanged;
             FormClosing += MainForm_FormClosing;
+            Resize += delegate { if (WindowState == FormWindowState.Minimized) MinimizeToTray(); };
             UpdateSyncServer();
             RefreshAll();
             AppendTranscript("Aegis", "Ready. Ask a question or press Mic to start a voice turn.", UiTheme.Text);
@@ -161,6 +163,24 @@ namespace Aegis.Windows
             var actions = new ToolStripMenuItem("Actions");
             AddMenuAction(actions, "Read reply", delegate { Speak(_lastSpokenReply, true); });
             AddMenuAction(actions, "Stop speech", delegate { StopSpeech(); });
+            var mute = new ToolStripMenuItem("Mute voice");
+            actions.DropDownOpening += delegate { mute.Text = _store.Device.SpeechMuted ? "Unmute voice" : "Mute voice"; };
+            mute.Click += delegate
+            {
+                lock (_stateGate)
+                {
+                    _store.Device.SpeechMuted = !_store.Device.SpeechMuted;
+                    _store.SaveDevice();
+                }
+                if (_store.Device.SpeechMuted)
+                {
+                    _speechTurn++;
+                    _followUpArmed = false;
+                    _speech.Stop();
+                }
+                SetStatus(_store.Device.SpeechMuted ? "Voice muted" : "Voice unmuted");
+            };
+            actions.DropDownItems.Add(mute);
             AddMenuAction(actions, "Edit transcript", delegate { EditVoiceTranscript(); });
             AddMenuAction(actions, "Voice diagnostics", delegate { ShowVoiceDiagnostics(); });
             AddMenuAction(actions, "Ask AI directly", delegate { AskAiButton(); });
@@ -172,6 +192,9 @@ namespace Aegis.Windows
             AddMenuAction(actions, "Sync now", delegate { SyncNow(); });
             AddMenuAction(actions, "Back up or restore", delegate { BackupRestore(); });
             AddMenuAction(actions, "Import roadmap", delegate { ImportRoadmap(); });
+            actions.DropDownItems.Add(new ToolStripSeparator());
+            AddMenuAction(actions, "Minimize to tray", delegate { MinimizeToTray(); });
+            AddMenuAction(actions, "Exit Aegis", delegate { _allowClose = true; Close(); });
             navigation.Items.AddRange(new ToolStripItem[] { _workspaceMenu, actions });
             MainMenuStrip = navigation;
 
@@ -190,10 +213,12 @@ namespace Aegis.Windows
             _statusStrip.Dock = DockStyle.Fill;
             _statusStrip.SizingGrip = false;
             _statusStrip.ShowItemToolTips = true;
+            _phaseLabel = new ToolStripStatusLabel("Ready") { Font = new Font("Segoe UI Semibold", 10), Padding = new Padding(10, 3, 8, 3) };
+            _statusStrip.Items.Add(_phaseLabel);
             _statusLabel = new ToolStripStatusLabel();
             _statusLabel.Spring = true;
             _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
-            _statusLabel.Text = "Ready. Microphone is off.";
+            _statusLabel.Text = "Microphone off";
             _statusStrip.Items.Add(_statusLabel);
 
             root.Controls.Add(navigation, 0, 0);
@@ -308,7 +333,19 @@ namespace Aegis.Windows
             var row = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, Padding = new Padding(8, 6, 12, 6) };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             for (int index = 0; index < 3; index++) row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            _input = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 12), AccessibleName = "Message Aegis", Margin = new Padding(4, 8, 4, 4) };
+            _input = new TextBox { Dock = DockStyle.Top, BorderStyle = BorderStyle.None, Font = new Font("Segoe UI", 12),
+                AccessibleName = "Message Aegis" };
+            var inputWell = new Panel { Anchor = AnchorStyles.Left | AnchorStyles.Right, Height = 34, Tag = UiTheme.SurfaceAlt, Padding = new Padding(11, 7, 8, 5),
+                Margin = new Padding(4, 4, 4, 4), MinimumSize = new Size(80, 32) };
+            inputWell.Controls.Add(_input);
+            inputWell.Click += delegate { _input.Focus(); };
+            inputWell.Paint += delegate(object sender, PaintEventArgs args)
+            {
+                using (var border = new Pen(_input.Focused ? UiTheme.Primary : UiTheme.Border))
+                    args.Graphics.DrawRectangle(border, 0, 0, inputWell.Width - 1, inputWell.Height - 1);
+            };
+            _input.Enter += delegate { inputWell.Invalidate(); };
+            _input.Leave += delegate { inputWell.Invalidate(); };
             _input.KeyDown += delegate(object sender, KeyEventArgs args)
             {
                 if (args.KeyCode != Keys.Enter) return;
@@ -316,8 +353,10 @@ namespace Aegis.Windows
                 ShowWorkspace(0);
                 RunCommand(_input.Text, false);
             };
-            row.Controls.Add(_input, 0, 0);
-            row.Controls.Add(MakeButton("Send", delegate { ShowWorkspace(0); RunCommand(_input.Text, false); }), 1, 0);
+            row.Controls.Add(inputWell, 0, 0);
+            var send = MakeButton("Send", delegate { ShowWorkspace(0); RunCommand(_input.Text, false); });
+            send.Tag = UiTheme.Primary;
+            row.Controls.Add(send, 1, 0);
             row.Controls.Add(MakeButton("Mic", delegate { ShowWorkspace(0); StartPushToTalk(); }), 2, 0);
             row.Controls.Add(MakeButton("Settings", delegate { OpenSettings(); }), 3, 0);
             return row;
@@ -385,8 +424,10 @@ namespace Aegis.Windows
 
             var next = DashboardCard("NEXT COMMITMENT");
             _nextTitle = DashboardLabel("", 16, UiTheme.Text, true);
+            _nextCountdown = DashboardLabel("", 14, UiTheme.Primary, true);
             _nextDetail = DashboardLabel("", 10, UiTheme.Muted);
             next.Controls.Add(_nextTitle);
+            next.Controls.Add(_nextCountdown);
             next.Controls.Add(_nextDetail);
             var timeline = DashboardCard("TODAY");
             _timeline = DashboardLabel("", 11, UiTheme.Text);
@@ -402,6 +443,10 @@ namespace Aegis.Windows
             weekly.Controls.Add(_weekToggleButton);
 
             var conversation = DashboardCard("CONVERSATION");
+            var overview = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1, Margin = Padding.Empty, Tag = UiTheme.Bg };
+            overview.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            foreach (var card in new[] { focus, next, timeline, weekly }) overview.Controls.Add(card);
             _transcript = new RichTextBox { Dock = DockStyle.Top, Height = 166, ReadOnly = true, BorderStyle = BorderStyle.None,
                 Font = new Font("Segoe UI", 11), DetectUrls = false, AccessibleName = "Conversation transcript" };
             conversation.Controls.Add(_transcript);
@@ -414,12 +459,9 @@ namespace Aegis.Windows
                 grid.SuspendLayout();
                 grid.Controls.Clear();
                 grid.ColumnCount = columns;
-                grid.Controls.Add(focus, 0, 0);
-                grid.Controls.Add(next, columns == 2 ? 1 : 0, columns == 2 ? 0 : 1);
-                grid.Controls.Add(timeline, 0, columns == 2 ? 1 : 2);
-                grid.Controls.Add(weekly, columns == 2 ? 1 : 0, columns == 2 ? 1 : 3);
-                grid.Controls.Add(conversation, 0, columns == 2 ? 2 : 4);
-                grid.SetColumnSpan(conversation, columns);
+                grid.Controls.Add(overview, 0, 0);
+                grid.Controls.Add(conversation, columns == 2 ? 1 : 0, columns == 2 ? 0 : 1);
+                _transcript.Height = columns == 2 ? 320 : 200;
                 grid.ResumeLayout();
             };
             viewport.Controls.Add(grid);
@@ -823,7 +865,9 @@ namespace Aegis.Windows
         private void RefreshNowSummaryLocked(long now)
         {
             NowSnapshot snapshot = NowBriefing.Build(_store.State, _store.Device, now);
-            _nextTitle.Text = snapshot.NextCommitment.Title;
+            _nextCommitment = snapshot.NextCommitment;
+            _nextTitle.Text = _nextCommitment.Title;
+            RefreshCommitmentCountdown(now);
             _nextDetail.Text = String.Join(Environment.NewLine, new[] { snapshot.NextCommitment.Time, snapshot.NextCommitment.Detail }
                 .Where(value => !String.IsNullOrWhiteSpace(value)).ToArray());
             _timeline.Text = snapshot.TodayItems.Count == 0 ? "Nothing else scheduled today." :
@@ -839,6 +883,17 @@ namespace Aegis.Windows
             _warnings.Visible = _warnings.Text.Length > 0;
             _weekToggleButton.Visible = snapshot.ThisWeekItems.Count > 1;
             _weekToggleButton.Text = _nowShowWeek ? "Show less" : "Weekly details";
+        }
+
+        private void RefreshCommitmentCountdown(long now)
+        {
+            long at = _nextCommitment == null ? 0 : _nextCommitment.At;
+            _nextCountdown.Visible = at > 0;
+            if (at <= 0) return;
+            long minutes = Math.Max(0, (long)Math.Ceiling((at - now) / 60000.0));
+            _nextCountdown.Text = minutes == 0 ? "Now" : minutes < 60 ? "In " + minutes + " min"
+                : minutes < 1440 ? "In " + minutes / 60 + " h " + minutes % 60 + " min"
+                : "In " + minutes / 1440 + " d " + (minutes % 1440) / 60 + " h";
         }
 
         private void RefreshTasksLocked(long now)

@@ -666,7 +666,7 @@ object EntityDialogs {
         addLabeled("Quiet hours end (HH:mm)", quietEnd)
         container.addView(speakRem)
         container.addView(UiStyle.row(activity).apply {
-            addView(UiStyle.secondaryButton(activity, "Test voice") {
+            addView(UiStyle.secondaryButton(activity, "Preview voice") {
                 val preview = d.copy().apply {
                     voiceName = if (voiceSpinner.selectedItemPosition == 0) "" else voiceSpinner.selectedItem.toString()
                     communicationStyle = styleSpinner.selectedItem.toString()
@@ -870,7 +870,6 @@ object EntityDialogs {
         val recordingSeconds = numField(d.recordingSeconds)
         val followUpSeconds = numField(d.followUpSeconds)
         val speechBudget = numField(d.transcriptionDailyBudget)
-        val confidence = numField(d.nativeConfidencePercent)
         speechUrl.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -889,7 +888,6 @@ object EntityDialogs {
             this.recordingSeconds = (recordingSeconds.text.toString().toIntOrNull() ?: 18).coerceIn(4, 45)
             this.followUpSeconds = (followUpSeconds.text.toString().toIntOrNull() ?: 0).coerceIn(0, 15)
             transcriptionDailyBudget = (speechBudget.text.toString().toIntOrNull() ?: 20).coerceIn(0, 10000)
-            nativeConfidencePercent = (confidence.text.toString().toIntOrNull() ?: 65).coerceIn(0, 100)
             this.llmBaseUrl = llmBaseUrl.text.toString().trim()
         }
         fun testSecrets() = LocalSecrets().apply {
@@ -911,10 +909,34 @@ object EntityDialogs {
         addLabeled("Daily transcription request limit", speechBudget)
         addLabeled("Recording limit in seconds", recordingSeconds)
         addLabeled("One follow-up capture in seconds (0 off)", followUpSeconds)
-        addLabeled("Review native transcripts below confidence %", confidence)
         val micTestLabel = UiStyle.muted(activity, "")
         var micTest: RemoteSpeech? = null
-        container.addView(UiStyle.secondaryButton(activity, "Start or cancel microphone test") {
+        val localMicTest = java.util.concurrent.atomic.AtomicBoolean()
+        val closingSettings = java.util.concurrent.atomic.AtomicBoolean()
+        container.addView(UiStyle.secondaryButton(activity, "Test microphone locally") {
+            if (activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                micTestLabel.text = "Grant microphone permission in Android app settings before testing."
+                return@secondaryButton
+            }
+            if (micTest != null || !localMicTest.compareAndSet(false, true)) return@secondaryButton
+            micTestLabel.text = "Listening for 1.5 seconds. This test stays on the phone."
+            Thread {
+                var microphone = "System default"
+                val result = runCatching {
+                    AndroidSpeechService.holdPlaybackForCapture().use {
+                        captureMicrophone(1500, { closingSettings.get() }, false, routed = { microphone = it }) { pcm, peak ->
+                            "$microphone delivered ${pcm.size / 32} ms of audio. Peak: ${peak * 100 / 32768}%."
+                        }
+                    }
+                }
+                localMicTest.set(false)
+                activity.runOnUiThread {
+                    if (!closingSettings.get()) micTestLabel.text = result.getOrElse { it.message ?: "Microphone check failed." }
+                }
+            }.start()
+        })
+        container.addView(UiStyle.secondaryButton(activity, "Record and transcribe a test phrase") {
+            if (localMicTest.get()) return@secondaryButton
             micTest?.let {
                 it.stop()
                 micTest = null
@@ -950,7 +972,7 @@ object EntityDialogs {
             provider.startSingleShot({}, {}, {})
         })
         container.addView(micTestLabel)
-        container.addView(UiStyle.muted(activity, "Audio is sent only during an enabled voice session or an explicit microphone test. Aegis keeps the recording in memory. Synthesis uses the installed offline voice chosen above."))
+        container.addView(UiStyle.muted(activity, "Audio is sent only during an enabled voice session or an explicit microphone test. Aegis keeps the recording in memory. Cloud voice falls back to the installed offline voice chosen above."))
 
         // Sync & Backup
         container.addView(UiStyle.heading(activity, "Sync & Encrypted Backup", 15f))
@@ -1100,7 +1122,7 @@ object EntityDialogs {
                     UiStyle.info(activity, "Settings not saved", exception.message ?: "Check your inputs.")
                 }
             }
-            .setOnDismissListener { micTest?.stop(); micTest = null }
+            .setOnDismissListener { closingSettings.set(true); micTest?.stop(); micTest = null }
             .show()
     }
 

@@ -120,12 +120,19 @@ In **Focus & Distraction Coaching**, set a weekly focus goal and opt into progre
 
 Interventions escalate from a notification to a direct warning and then speech if **Speak reminders** is enabled. Final-stage restriction is optional. Windows can minimize the foreground app. Android may suppress a home-screen launch from the background. Android also batches alarms based on battery state and system policy, so background intervention and overrun reminders can arrive after their requested time.
 
+### Check the microphone and voice separately
+
+- Windows **Voice > Test mic (1.5s)** and Android **Speech transcription > Test microphone locally** report whether the microphone delivers audio. These checks do not upload any recording. Check the input device and level if the meter stays at zero.
+- After the local test, enable remote transcription and use **Record and transcribe a test phrase** to check the microphone and Whisper together. Enable voice transcript sharing with the reasoning provider if you want Groq to interpret what you say.
+- **Preview voice** tests playback. Configure speed and volume in Voice settings or use **Actions > Mute voice** to silence replies without changing the configured level. **Stop speech** interrupts playback. Pressing Mic stops playback before capture begins.
+- Aegis speaks conversational replies automatically. Reminder and focus speech follow the reminder setting and quiet hours. Cloud voice is optional and falls back to the native device voice.
+
 ### Choose speech transcription
 
 - Windows defaults to Windows SAPI. The Voice tab also supports a local Whisper CLI executable and model. Use a multilingual model with language **auto** for mixed-language speech.
 - Android defaults to on-device speech recognition on supported Android versions. Install the device's offline language pack to use it. Output uses the installed offline voice selected in Settings.
 - To use remote transcription, explicitly enable audio sharing in **Transcription** on Windows or **Speech transcription** on Android. Choose **Groq Whisper Large V3 Turbo** or supply a compatible HTTPS transcription endpoint and model. Leave the language blank for automatic detection. Vocabulary hints go to the selected endpoint with the recording. [Groq transcription documentation](https://console.groq.com/docs/speech-to-text)
-- Set a dedicated transcription key, or explicitly allow key reuse when both URLs point to Groq. **Record and transcribe a test phrase** on Windows or **Start or cancel microphone test** on Android uses the microphone and selected endpoint. Remote audio stays in memory in Aegis. Local Whisper uses a temporary WAV and removes it after processing.
+- Set a dedicated transcription key, or explicitly allow key reuse when both URLs point to Groq. **Record and transcribe a test phrase** on Windows or **Record and transcribe a test phrase** on Android uses the microphone and selected endpoint. Remote audio stays in memory in Aegis. Local Whisper uses a temporary WAV and removes it after processing.
 - Set a recording timeout and a daily transcription limit. An optional 4–15 second follow-up capture starts once after a successful spoken reply while Aegis has focus. The default is off. Review uncertain transcripts and use the microphone again to retry after an error.
 
 ### Diagnose Groq and Ollama

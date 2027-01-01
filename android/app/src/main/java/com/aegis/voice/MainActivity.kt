@@ -55,6 +55,9 @@ class MainActivity : Activity() {
     private val dialogueHistory = mutableListOf<DialogueMessage>()
     private var remoteSpeech: RemoteSpeech? = null
     private var followUpArmed = false
+    private var capturePlaybackHold: java.io.Closeable? = null
+    private var speechTurn = 0
+    private var offlineTurn = false
     private var voiceStarting = false
     private var voiceCapture = "Microphone off."
     private var voiceProvider = ""
@@ -65,12 +68,12 @@ class MainActivity : Activity() {
     private var voiceError = ""
     private var transcriptionMs = 0L
     private var reasoningMs = 0L
-    private var tone: android.media.ToneGenerator? = null
     private var lastSpokenReply = ""
 
     private lateinit var workspaceButton: android.widget.Button
     private lateinit var contentContainer: LinearLayout
     private lateinit var statusView: TextView
+    private lateinit var phaseView: TextView
     private var currentTab: Tab = Tab.NOW
     private var showCompletedTasks = false
     private var showTodayDetails = false
@@ -134,7 +137,6 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         app.onSyncStatusChanged = null
         stopRecognition()
-        tone?.release()
         speech.shutdown()
         conversationTurn++
         dialogueWorker.shutdownNow()
@@ -177,7 +179,7 @@ class MainActivity : Activity() {
 
         // Status footer
         statusView = TextView(this).apply {
-            text = "Ready. Microphone is off."
+            text = "Microphone off"
             textSize = 11.5f
             setTextColor(UiStyle.MUTED)
             setBackgroundColor(UiStyle.SURFACE)
@@ -189,7 +191,14 @@ class MainActivity : Activity() {
             setBackgroundColor(UiStyle.BORDER)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
         })
-        root.addView(statusView, UiStyle.matchWidth())
+        val statusLine = UiStyle.row(this).apply { setBackgroundColor(UiStyle.SURFACE) }
+        phaseView = UiStyle.body(this, "Ready", UiStyle.PRIMARY, 12f).apply {
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(12), dp(6), 0, dp(8))
+        }
+        statusLine.addView(phaseView)
+        statusLine.addView(statusView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(statusLine, UiStyle.matchWidth())
         val composer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiStyle.SURFACE)
@@ -251,6 +260,7 @@ class MainActivity : Activity() {
     }
 
     private fun showActions() {
+        val muted = app.withState { it.device.speechMuted }
         val actions: List<Pair<String, () -> Unit>> = listOf(
             "Read reply" to { speakConversation(lastSpokenReply) },
             "Stop speech" to {
@@ -259,6 +269,11 @@ class MainActivity : Activity() {
                 stopRecognition()
                 speech.stop()
                 setStatus("Speech stopped.")
+            },
+            (if (muted) "Unmute voice" else "Mute voice") to {
+                app.withState { it.device.speechMuted = !muted; it.saveDevice() }
+                if (!muted) { speechTurn++; followUpArmed = false; speech.stop() }
+                setStatus(if (muted) "Voice unmuted" else "Voice muted")
             },
             "Voice diagnostics" to { showVoiceDiagnostics() },
             "Edit transcript" to {
@@ -380,7 +395,28 @@ class MainActivity : Activity() {
         nextCard.addView(UiStyle.badge(this, "NEXT COMMITMENT", UiStyle.MUTED, UiStyle.NEUTRAL_BG))
         nextCard.addView(UiStyle.spacer(this, 0, 5))
         nextCard.addView(UiStyle.heading(this, snapshot.nextCommitment.title, 15.5f))
-        if (snapshot.nextCommitment.time.isNotBlank()) nextCard.addView(UiStyle.body(this, snapshot.nextCommitment.time, UiStyle.PRIMARY, 13f))
+        val commitment = snapshot.nextCommitment
+        if (commitment.at > 0L) {
+            fun remaining(): String {
+                val minutes = ((commitment.at - TimeUtil.now()).coerceAtLeast(0L) + 59999L) / 60000L
+                return when {
+                    minutes == 0L -> "Now"
+                    minutes < 60L -> "In $minutes min"
+                    minutes < 1440L -> "In ${minutes / 60} h ${minutes % 60} min"
+                    else -> "In ${minutes / 1440} d ${minutes % 1440 / 60} h"
+                }
+            }
+            val countdown = UiStyle.body(this, remaining(), UiStyle.PRIMARY, 17f)
+            nextCard.addView(countdown)
+            countdown.postDelayed(object : Runnable {
+                override fun run() {
+                    if (!countdown.isAttachedToWindow || countdown.windowVisibility != View.VISIBLE) return
+                    countdown.text = remaining()
+                    countdown.postDelayed(this, 15000L)
+                }
+            }, 15000L)
+        }
+        if (commitment.time.isNotBlank()) nextCard.addView(UiStyle.body(this, commitment.time, UiStyle.MUTED, 13f))
         nextCard.addView(UiStyle.muted(this, snapshot.nextCommitment.detail, 12.5f))
         contentContainer.addView(nextCard, UiStyle.matchWidth(8, this))
 
@@ -1128,7 +1164,7 @@ class MainActivity : Activity() {
         val now = TimeUtil.now()
         val source = if (fromVoice) "voice" else "typed"
         conversationTurn++
-        if (!fromVoice) { followUpArmed = false; stopRecognition() }
+        if (!fromVoice) { followUpArmed = false; stopRecognition(); speechTurn++; speech.stop() }
         val key = text.trimEnd('.', '?', '!').lowercase(java.util.Locale.ROOT)
         if (key == "repeat that" || key == "say that again") {
             speakReply(lastSpokenReply, fromVoice)
@@ -1247,7 +1283,7 @@ class MainActivity : Activity() {
         setStatus(outcome.message)
         if (!outcome.stopSpeech) {
             lastSpokenReply = outcome.briefing?.spoken ?: conversationSpeech(outcome.message)
-            if (outcome.briefing != null || fromVoice) speakReply(lastSpokenReply, fromVoice)
+            if (outcome.success || fromVoice) speakReply(lastSpokenReply, fromVoice)
         }
         renderCurrentTab()
     }
@@ -1260,20 +1296,13 @@ class MainActivity : Activity() {
         transcriptionApiKey = store.secrets.transcriptionApiKey
     }
 
-    private fun speakConversation(text: String) {
-        if (recognizer == null && remoteSpeech == null) {
-            val (device, secrets) = app.withState { it.device.copy() to copySecrets(it) }
-            speech.speak(text, device, userInitiated = true, secrets = secrets)
-        }
-    }
+    private fun speakConversation(text: String) = speakReply(text, fromVoice = false)
 
     private fun showBriefing(kind: BriefingKind) {
-        val (briefing, device, secrets) = app.withState { store ->
-            Triple(BriefingEngine.generate(store.state, TimeUtil.now(), kind), store.device.copy(), copySecrets(store))
-        }
+        val briefing = app.withState { BriefingEngine.generate(it.state, TimeUtil.now(), kind) }
         addTranscript("Aegis — ${briefing.title}", briefing.text, UiStyle.PRIMARY)
         setStatus("${briefing.title} ready.")
-        speech.speak(briefing.spoken, device, userInitiated = true, secrets = secrets)
+        speakConversation(briefing.spoken)
         renderCurrentTab()
     }
 
@@ -1297,17 +1326,22 @@ class MainActivity : Activity() {
             text.startsWith("add task ")
 
     private fun speakReply(text: String, fromVoice: Boolean) {
-        if (text.isBlank() || recognizer != null || remoteSpeech != null) return
+        if (text.isBlank() || voiceStarting || recognizer != null || remoteSpeech != null) return
         val turn = conversationTurn
         val followUp = fromVoice && followUpArmed
         if (followUp) followUpArmed = false
         val (settings, secrets) = app.withState { it.device.copy() to copySecrets(it) }
-        speech.speak(text, settings, userInitiated = true, secrets = secrets, onSpoken = if (!followUp) null else { {
-            runOnUiThread {
-                if (!isDestroyed && hasWindowFocus() && turn == conversationTurn && settings.followUpSeconds >= 4)
-                    startVoiceCapture(followUp = true)
-            }
-        } })
+        if (!speech.canSpeak(settings, userInitiated = true)) return
+        val voice = ++speechTurn
+        setStatus("Speaking")
+        speech.speak(text, settings, userInitiated = true, secrets = secrets,
+            onDone = { runOnUiThread { if (speechTurn == voice && turn == conversationTurn) setStatus("Ready") } },
+            onSpoken = if (!followUp) null else { {
+                runOnUiThread {
+                    if (!isDestroyed && hasWindowFocus() && turn == conversationTurn && voice == speechTurn && settings.followUpSeconds >= 4)
+                        startVoiceCapture(followUp = true)
+                }
+            } })
     }
 
     private fun askAi(question: String, speakReply: Boolean, offlineText: String? = null) {
@@ -1328,7 +1362,8 @@ class MainActivity : Activity() {
         }
         val snapshot = app.snapshotState()
         val history = dialogueHistory.toList()
-        setStatus("Asking " + (if (primary.isConfigured) primary.modelName else settings.llmFallbackModel) + "…")
+        offlineTurn = false
+        setStatus("Thinking · " + (if (primary.isConfigured) primary.modelName else settings.llmFallbackModel) + "…")
         dialogueWorker.execute {
             val started = android.os.SystemClock.elapsedRealtime()
             val result = runCatching {
@@ -1338,7 +1373,7 @@ class MainActivity : Activity() {
                         else { store.saveDevice(); true }
                     }
                 }, active = { turn == conversationTurn }, onStreaming = {
-                    runOnUiThread { if (turn == conversationTurn && !isDestroyed) setStatus("AI reply is arriving…") }
+                    runOnUiThread { if (turn == conversationTurn && !isDestroyed) setStatus("Thinking · receiving reply") }
                 })
             }
             runOnUiThread {
@@ -1354,7 +1389,7 @@ class MainActivity : Activity() {
                         addTranscript("Aegis (AI)", reply.text, UiStyle.SUCCESS)
                         setStatus(if (reply.usedFallback && reply.fallbackNotice.isNotBlank()) reply.fallbackNotice else "AI reply received.")
                         lastSpokenReply = conversationSpeech(reply.text)
-                        if (speakReply) speakReply(lastSpokenReply, true)
+                        speakReply(lastSpokenReply, speakReply)
                         renderCurrentTab()
                     } else {
                         voiceIntent = proposal.intent.name
@@ -1385,11 +1420,13 @@ class MainActivity : Activity() {
     }
 
     private fun showAiUnavailable(message: String, fromVoice: Boolean, offlineText: String?) {
+        offlineTurn = true
         if (offlineText != null) {
             val now = TimeUtil.now()
             val fallback = conversation.parse(offlineText, now)
             if (fallback.intent != CommandIntent.UNKNOWN) {
-                addTranscript("Connection", "$message Using offline commands.", UiStyle.WARN)
+                addTranscript("Offline", message, UiStyle.WARN)
+                setStatus("Offline · using local scheduling")
                 val response = app.withState { store ->
                     val local = if (fallback.intent == CommandIntent.START_FOCUS || fallback.intent == CommandIntent.TAKE_BREAK)
                         executeFocusIntentLocked(store, fallback, now)
@@ -1440,7 +1477,7 @@ class MainActivity : Activity() {
         addTranscript("Aegis — Council", CouncilEngine.formatDecision(record), UiStyle.PRIMARY)
         setStatus("Council saved: " + record.verdict)
         lastSpokenReply = "The Council recommends " + record.verdict + "."
-        if (fromVoice) speakConversation(lastSpokenReply)
+        speakReply(lastSpokenReply, fromVoice)
         renderCurrentTab()
     }
 
@@ -1491,10 +1528,10 @@ class MainActivity : Activity() {
         reasoningMs = 0
         voiceTools = ""
         voiceProvider = if (settings.transcriptionEnabled) settings.transcriptionModel + " (remote)" else "Android on-device"
-        voiceCapture = "Microphone starting."
+        voiceCapture = "Listening · opening microphone"
         setStatus(voiceCapture)
-        speech.stop()
-        playVoiceCue()
+        speechTurn++
+        capturePlaybackHold = AndroidSpeechService.holdPlaybackForCapture()
         val turn = conversationTurn
         if (settings.transcriptionEnabled) {
             lateinit var provider: RemoteSpeech
@@ -1503,14 +1540,14 @@ class MainActivity : Activity() {
             }) { result, latency, mic ->
                 runOnUiThread {
                     if (remoteSpeech !== provider || turn != conversationTurn || isDestroyed) return@runOnUiThread
-                    remoteSpeech = null
+                    stopRecognition()
                     voiceCapture = "Microphone off."
                     voiceMicrophone = mic
                     transcriptionMs = latency
                     result.onSuccess {
                         voiceTranscript = it
                         val parsed = conversation.parse(it, TimeUtil.now())
-                        if (readOnlyVoice(parsed) || (settings.llmEnabled && settings.llmShareVoiceTranscript &&
+                        if (parsed.intent == CommandIntent.UNKNOWN || readOnlyVoice(parsed) || (settings.llmEnabled && settings.llmShareVoiceTranscript &&
                                 !localFastPath(parsed, it.lowercase(java.util.Locale.ROOT)))) runCommand(it, fromVoice = true)
                         else showVoiceConfirmDialog(listOf(it), null, "Remote transcription")
                     }.onFailure {
@@ -1520,29 +1557,17 @@ class MainActivity : Activity() {
                 }
             }
             remoteSpeech = provider
-            val host = java.net.URI(settings.transcriptionUrl).host
             window.decorView.postDelayed({
-                if (remoteSpeech === provider) {
-                    voiceCapture = "Microphone on. This session sends audio to $host."
-                    setStatus(voiceCapture)
-                    provider.startSingleShot({}, {}, {})
-                }
-            }, 180)
+                if (remoteSpeech === provider) provider.startSingleShot({}, {}, {})
+            }, 250)
         } else {
             voiceStarting = true
             window.decorView.postDelayed({
                 if (turn == conversationTurn && !isDestroyed && hasWindowFocus()) {
                     voiceStarting = false
                     startOfflineRecognition(settings)
-                } else if (turn == conversationTurn) voiceStarting = false
-            }, 180)
-        }
-    }
-
-    private fun playVoiceCue() {
-        runCatching {
-            val cue = tone ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 45).also { tone = it }
-            cue.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 130)
+                } else if (turn == conversationTurn) stopRecognition()
+            }, 250)
         }
     }
 
@@ -1554,6 +1579,7 @@ class MainActivity : Activity() {
 
     private fun startOfflineRecognition(settings: DeviceSettings) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            stopRecognition()
             setStatus("On-device speech recognition requires Android 12 or later; network recognition is not used.")
             return
         }
@@ -1563,24 +1589,23 @@ class MainActivity : Activity() {
             return
         }
         if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            stopRecognition()
             setStatus("No on-device recognizer installed. Install an offline speech language in Android settings.")
             return
         }
         try {
-            speech.stop()
-            stopRecognition()
             val sr = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
             recognizer = sr
             val started = android.os.SystemClock.elapsedRealtime()
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    if (recognizer === sr) { voiceCapture = "Microphone on. Listening on this device."; setStatus(voiceCapture) }
+                    if (recognizer === sr) { voiceCapture = "Listening · on-device recognition"; setStatus(voiceCapture) }
                 }
                 override fun onBeginningOfSpeech() = Unit
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
                 override fun onEndOfSpeech() {
-                    if (recognizer === sr) { voiceCapture = "Microphone off. Processing on this device."; setStatus(voiceCapture) }
+                    if (recognizer === sr) { voiceCapture = "Thinking · on-device recognition"; setStatus(voiceCapture) }
                 }
                 override fun onError(error: Int) {
                     if (recognizer !== sr) return
@@ -1607,11 +1632,9 @@ class MainActivity : Activity() {
                     voiceTranscript = best
                     val parsed = conversation.parse(best, TimeUtil.now())
                     val isReadOnly = readOnlyVoice(parsed)
-                    val uncertain = (!isReadOnly && (!bestConf.isFinite() || bestConf < settings.nativeConfidencePercent.coerceIn(0, 100) / 100f)) ||
-                        (parsed.intent == CommandIntent.UNKNOWN && !settings.llmShareVoiceTranscript)
-                    addTranscript("You (voice)", "Heard ($confLabel): $best" +
-                        (if (candidates.size > 1) "\nAlternatives: " + candidates.drop(1).take(3).joinToString(" | ") else ""), UiStyle.MUTED)
-                    if (uncertain) {
+                    val useAi = settings.llmEnabled && settings.llmShareVoiceTranscript &&
+                        !localFastPath(parsed, best.lowercase(java.util.Locale.ROOT))
+                    if (!isReadOnly && !useAi && parsed.intent != CommandIntent.UNKNOWN) {
                         showVoiceConfirmDialog(candidates, scores, confLabel)
                     } else {
                         runCommand(best, fromVoice = true)
@@ -1699,6 +1722,8 @@ class MainActivity : Activity() {
         val active = recognizer
         recognizer = null
         try { active?.destroy() } catch (exception: Exception) { }
+        capturePlaybackHold?.close()
+        capturePlaybackHold = null
     }
 
     // ------------------------------------------------------------------ Sync, Google, Backup & Import
@@ -2091,7 +2116,16 @@ class MainActivity : Activity() {
     }
 
     private fun setStatus(message: String) {
-        if (::statusView.isInitialized) statusView.text = message.replace("\n", " ").trim()
+        if (!::phaseView.isInitialized) return
+        val clean = message.replace("\n", " ").trim()
+        val phase = listOf("Listening", "Thinking", "Speaking", "Offline").firstOrNull { clean.startsWith(it, ignoreCase = true) }
+        phaseView.text = phase ?: if (!offlineTurn && app.withState { it.device.llmEnabled }) "Ready" else "Offline"
+        phaseView.setTextColor(if (phaseView.text == "Offline") UiStyle.WARN else UiStyle.PRIMARY)
+        statusView.text = when {
+            clean == phase || clean == "Ready" -> ""
+            phase != null -> clean.removePrefix(phase).trimStart(' ', '·', '.')
+            else -> clean
+        }
     }
 
     companion object {

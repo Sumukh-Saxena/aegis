@@ -621,6 +621,7 @@ namespace Aegis.Windows
         public string VoiceName { get; set; }
         public int SpeakingRate { get; set; }
         public int Volume { get; set; }
+        public bool SpeechMuted { get; set; }
         public string CommunicationStyle { get; set; }
         /// <summary>sapi | whisper</summary>
         public string SpeechEngine { get; set; }

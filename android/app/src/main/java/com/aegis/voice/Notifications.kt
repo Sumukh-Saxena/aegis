@@ -327,7 +327,7 @@ class ReminderReceiver : BroadcastReceiver() {
             return
         }
         NotificationHelper.showReminder(context, copy)
-        if (!device.speakReminders || AegisApp.isQuietHours(now, device) || device.volume == 0) {
+        if (!device.speakReminders || AegisApp.isQuietHours(now, device) || device.speechMuted || device.volume == 0) {
             pending.finish()
             return
         }
@@ -519,7 +519,7 @@ private fun speakInBackground(
     message: String,
     onFinished: () -> Unit,
 ) {
-    if (message.isBlank() || AegisApp.isQuietHours(TimeUtil.now(), device) || device.volume == 0) {
+    if (message.isBlank() || AegisApp.isQuietHours(TimeUtil.now(), device) || device.speechMuted || device.volume == 0) {
         onFinished()
         return
     }

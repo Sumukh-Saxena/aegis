@@ -68,10 +68,12 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
         }
     }
 
+    init { synchronized(captureLock) { services.add(this) } }
+
     override fun availableVoices(): List<String> = localVoices.map { it.name }
 
     fun canSpeak(device: DeviceSettings, userInitiated: Boolean): Boolean {
-        if (device.volume <= 0) return false
+        if (captureCount > 0 || device.speechMuted || device.volume <= 0) return false
         if (!userInitiated && AegisApp.isQuietHours(TimeUtil.now(), device)) return false
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         return audio.ringerMode == AudioManager.RINGER_MODE_NORMAL
@@ -139,6 +141,7 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
                             } else false
                         }
                         if (shouldNotify) {
+                            player.release()
                             onDone?.invoke()
                             onSpoken?.invoke()
                         }
@@ -156,12 +159,20 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
                         if (shouldNotify) onDone?.invoke()
                         true
                     }
-                    player.start()
+                    synchronized(this) {
+                        if (generation == cloudGeneration && cloudPlayer === player && captureCount == 0) {
+                            player.start()
+                            player.playbackParams = android.media.PlaybackParams().setSpeed(rateToMultiplier(deviceCopy.speakingRate))
+                        }
+                    }
                 } catch (error: Exception) {
                     if (generation != cloudGeneration) return@Thread
                     // Any cloud voice failure falls back to the native installed voice.
                     mainHandler.post {
-                        if (generation == cloudGeneration) speakNative(styled, deviceCopy, onDone, onSpoken)
+                        if (generation == cloudGeneration) {
+                            synchronized(this) { stopPlaybackLocked() }
+                            speakNative(styled, deviceCopy, onDone, onSpoken)
+                        }
                     }
                 }
             }.start()
@@ -171,7 +182,7 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
     }
 
     private fun speakNative(styled: String, device: DeviceSettings, onDone: (() -> Unit)?, onSpoken: (() -> Unit)?) {
-        if (!ready) {
+        if (!ready || captureCount > 0) {
             onDone?.invoke()
             return
         }
@@ -213,7 +224,10 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, device.volume / 100f)
             }
             val code = tts.speak(styled, TextToSpeech.QUEUE_FLUSH, params, utterance)
-            if (code == TextToSpeech.ERROR) onDone?.invoke()
+            if (code == TextToSpeech.ERROR) {
+                activeUtterance = null
+                onDone?.invoke()
+            }
         } catch (exception: RuntimeException) {
             onDone?.invoke()
         }
@@ -247,6 +261,7 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
     }
 
     override fun shutdown() {
+        synchronized(captureLock) { services.remove(this) }
         synchronized(this) {
             cloudGeneration++
             stopPlaybackLocked()
@@ -257,6 +272,22 @@ class AndroidSpeechService(private val context: Context) : SpeechSynthesizerPort
     }
 
     companion object {
+        private val captureLock = Any()
+        private val services = mutableSetOf<AndroidSpeechService>()
+        @Volatile private var captureCount = 0
+
+        fun holdPlaybackForCapture(): java.io.Closeable {
+            val active = synchronized(captureLock) {
+                captureCount++
+                services.toList()
+            }
+            active.forEach { it.stop() }
+            val released = java.util.concurrent.atomic.AtomicBoolean()
+            return java.io.Closeable {
+                if (released.compareAndSet(false, true)) synchronized(captureLock) { captureCount-- }
+            }
+        }
+
         fun rateToMultiplier(rate: Int): Float = (1.0f + rate.coerceIn(-10, 10) * 0.1f).coerceIn(0.5f, 2.0f)
 
         fun applyStyle(message: String, style: String): String {

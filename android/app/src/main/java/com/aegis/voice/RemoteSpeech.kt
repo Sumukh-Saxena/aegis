@@ -28,10 +28,15 @@ internal class RemoteSpeech(
             var latency = 0L
             var microphone = "System default"
             val response = runCatching {
-                val audio = capture { microphone = it }
+                val audio = AndroidSpeechService.holdPlaybackForCapture().use {
+                    captureMicrophone(settings.recordingSeconds.coerceIn(4, 45) * 1000L, { stopped }, true,
+                        routed = { microphone = it },
+                        started = { status("Listening · recording microphone audio") },
+                        consume = { pcm, _ -> Transcription.wav(pcm) })
+                }
                 try {
                     check(!stopped)
-                    status("Microphone off. Transcribing audio remotely.")
+                    status("Thinking · transcribing recorded audio")
                     val started = SystemClock.elapsedRealtime()
                     try {
                         Transcription.send(settings, key, audio) {
@@ -51,54 +56,66 @@ internal class RemoteSpeech(
         }, "Aegis remote transcription").start()
     }
 
-    @SuppressLint("MissingPermission")
-    private fun capture(routed: (String) -> Unit): ByteArray {
-        val bytesPerChunk = 3200
-        val channels = AudioFormat.CHANNEL_IN_MONO
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val buffer = AudioRecord.getMinBufferSize(16000, channels, encoding)
-        check(buffer > 0) { "This microphone does not support the recording format." }
-        val record = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, channels, encoding, buffer.coerceAtLeast(bytesPerChunk * 3))
-        try {
-            check(record.state == AudioRecord.STATE_INITIALIZED) { "Could not open the microphone." }
-            check(!stopped)
-            record.startRecording()
-            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Could not start the microphone." }
-            routed(record.routedDevice?.productName?.toString() ?: "System default")
-            val memory = ByteArrayOutputStream()
-            val chunk = ByteArray(bytesPerChunk)
-            val deadline = SystemClock.elapsedRealtime() + settings.recordingSeconds.coerceIn(4, 45) * 1000L
-            var lastSpeech = 0L
-            while (!stopped && SystemClock.elapsedRealtime() < deadline) {
-                val read = record.read(chunk, 0, chunk.size, AudioRecord.READ_NON_BLOCKING)
-                check(read >= 0) { "The microphone stopped delivering audio." }
-                if (read == 0) {
-                    Thread.sleep(20)
-                    continue
-                }
-                memory.write(chunk, 0, read)
-                var energy = 0.0
-                for (i in 0 until read - 1 step 2) {
-                    val sample = ((chunk[i + 1].toInt() shl 8) or (chunk[i].toInt() and 255)).toShort().toDouble()
-                    energy += sample * sample
-                }
-                val now = SystemClock.elapsedRealtime()
-                if (sqrt(energy / (read / 2).coerceAtLeast(1)) >= 500) lastSpeech = now
-                if (lastSpeech > 0 && now - lastSpeech >= 1500) break
-            }
-            check(!stopped)
-            check(lastSpeech > 0 && memory.size() > 0) { "No speech detected. Check the microphone." }
-            val pcm = memory.toByteArray()
-            return try { Transcription.wav(pcm) } finally { pcm.fill(0); chunk.fill(0) }
-        } finally {
-            runCatching { record.stop() }
-            record.release()
-        }
-    }
-
     override fun stop() {
         stopped = true
         val active = connection
         if (active != null) Thread { active.disconnect() }.start()
+    }
+}
+
+@SuppressLint("MissingPermission")
+internal fun <T> captureMicrophone(durationMs: Long, stopped: () -> Boolean, endOnSilence: Boolean,
+    routed: (String) -> Unit = {}, started: () -> Unit = {}, consume: (ByteArray, Int) -> T): T {
+    val bytesPerChunk = 3200
+    val channels = AudioFormat.CHANNEL_IN_MONO
+    val encoding = AudioFormat.ENCODING_PCM_16BIT
+    val buffer = AudioRecord.getMinBufferSize(16000, channels, encoding)
+    check(buffer > 0) { "This microphone does not support the recording format." }
+    val record = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, channels, encoding, buffer.coerceAtLeast(bytesPerChunk * 3))
+    try {
+        check(record.state == AudioRecord.STATE_INITIALIZED) { "Could not open the microphone." }
+        check(!stopped())
+        record.startRecording()
+        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Could not start the microphone." }
+        routed(record.routedDevice?.productName?.toString() ?: "System default")
+        started()
+        val memory = ByteArrayOutputStream()
+        val chunk = ByteArray(bytesPerChunk)
+        val deadline = SystemClock.elapsedRealtime() + durationMs
+        var lastSpeech = 0L
+        var peak = 0
+        var lastBuffer = SystemClock.elapsedRealtime()
+        var ambient = 200.0
+        while (!stopped() && SystemClock.elapsedRealtime() < deadline) {
+            val read = record.read(chunk, 0, chunk.size, AudioRecord.READ_NON_BLOCKING)
+            check(read >= 0) { "The microphone stopped delivering audio." }
+            if (read == 0) {
+                check(SystemClock.elapsedRealtime() - lastBuffer < 2500L) { "The microphone stopped delivering audio." }
+                Thread.sleep(20)
+                continue
+            }
+            memory.write(chunk, 0, read)
+            var energy = 0.0
+            for (i in 0 until read - 1 step 2) {
+                val sample = ((chunk[i + 1].toInt() shl 8) or (chunk[i].toInt() and 255)).toShort().toDouble()
+                peak = maxOf(peak, kotlin.math.abs(sample.toInt()))
+                energy += sample * sample
+            }
+            val now = SystemClock.elapsedRealtime()
+            lastBuffer = now
+            val rms = sqrt(energy / (read / 2).coerceAtLeast(1))
+            ambient = minOf(ambient, rms)
+            if (rms >= maxOf(160.0, ambient * 2.5)) lastSpeech = now
+            if (endOnSilence && lastSpeech > 0 && now - lastSpeech >= 1500) break
+            if (endOnSilence && peak == 0 && memory.size() >= 160000) break
+        }
+        check(!stopped())
+        check(memory.size() > 0) { "The microphone did not deliver any audio." }
+        check(!endOnSilence || peak > 0) { "The microphone delivered only silence. Check input routing and volume." }
+        val pcm = memory.toByteArray()
+        return try { consume(pcm, peak) } finally { pcm.fill(0); chunk.fill(0) }
+    } finally {
+        runCatching { record.stop() }
+        record.release()
     }
 }

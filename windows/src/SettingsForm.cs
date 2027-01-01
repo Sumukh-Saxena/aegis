@@ -67,7 +67,6 @@ namespace Aegis.Windows
         private readonly ComboBox _speechEngine = new ComboBox();
         private readonly ComboBox _speechCulture = new ComboBox();
         private readonly ComboBox _speechMic = new ComboBox();
-        private readonly NumericUpDown _autoExecConfidence = new NumericUpDown();
         private readonly TextBox _whisperExe = new TextBox();
         private readonly TextBox _whisperModel = new TextBox();
         private readonly TextBox _whisperLang = new TextBox();
@@ -416,7 +415,7 @@ namespace Aegis.Windows
             foreach (string name in SpeechService.InstalledVoices()) _voice.Items.Add(name);
             AddRow(table, "Windows voice", _voice);
             Button test = new Button();
-            test.Text = "Test voice";
+            test.Text = "Preview voice";
             test.AutoSize = true;
             test.Click += delegate { TestVoice(); };
             AddRow(table, "", test);
@@ -471,8 +470,7 @@ namespace Aegis.Windows
             _micTestLabel.ForeColor = Color.DimGray;
             AddControl(table, _micTestLabel);
 
-            PrepareNumber(_autoExecConfidence, 0, 100, 5);
-            AddRow(table, "Auto-execute confidence (%)", _autoExecConfidence);
+            AddHint(table, "Voice changes are reviewed according to the action. Recognition confidence does not block valid speech.");
 
             _whisperExe.Width = 300;
             AddRow(table, "Whisper CLI exe (optional)", _whisperExe);
@@ -486,9 +484,8 @@ namespace Aegis.Windows
                 : String.Join(", ", installedRecs.Select(r => r.Culture.Name).ToArray());
             string lastRec = String.IsNullOrEmpty(_device.LastRecognitionSummary) ? "(none yet)" : _device.LastRecognitionSummary;
             AddHint(table, "Diagnostics — Installed SAPI languages: " + recList
-                + Environment.NewLine + "Last recognition: " + lastRec
-                + Environment.NewLine + "Tip: Low-confidence or Whisper transcripts always ask for confirmation before running state-changing commands.");
-            AddHint(table, "Aegis speaks only when you press Push to talk / Test voice, or when an enabled reminder or briefing is delivered. It never listens in the background.");
+                + Environment.NewLine + "Last recognition: " + lastRec);
+            AddHint(table, "Aegis speaks replies automatically. Set volume to zero to mute. Reminders respect quiet hours. The microphone opens only when you request it.");
             return page;
         }
 
@@ -904,7 +901,6 @@ namespace Aegis.Windows
                     { _speechMic.SelectedIndex = i; break; }
                 }
             }
-            _autoExecConfidence.Value = Math.Max(0, Math.Min(100, (int)Math.Round(_device.SpeechAutoExecuteConfidence * 100)));
             _whisperExe.Text = _device.WhisperExecutablePath ?? "";
             _whisperModel.Text = _device.WhisperModelPath ?? "";
             _whisperLang.Text = String.IsNullOrEmpty(_device.WhisperLanguage) ? "en" : _device.WhisperLanguage;
@@ -963,7 +959,9 @@ namespace Aegis.Windows
         private void TestMicrophone()
         {
             string micName = _speechMic.SelectedIndex > 0 ? Convert.ToString(_speechMic.SelectedItem) : "";
-            int deviceIdx = SpeechHardware.ResolveDeviceIndex(micName);
+            int deviceIdx;
+            try { deviceIdx = SpeechHardware.ResolveDeviceIndex(micName); }
+            catch (InvalidOperationException error) { _micTestLabel.Text = error.Message; return; }
             _micTestLabel.Text = "Listening for 1.5 seconds — speak normally...";
             _micLevelBar.Value = 0;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -1118,7 +1116,6 @@ namespace Aegis.Windows
                 _device.SpeechCulture = dash > 0 ? rawLang.Substring(0, dash).Trim() : rawLang.Trim();
             }
             _device.SpeechMicrophoneName = _speechMic.SelectedIndex > 0 ? Convert.ToString(_speechMic.SelectedItem) : "";
-            _device.SpeechAutoExecuteConfidence = ((double)_autoExecConfidence.Value) / 100.0;
             _device.WhisperExecutablePath = _whisperExe.Text.Trim();
             _device.WhisperModelPath = _whisperModel.Text.Trim();
             _device.WhisperLanguage = String.IsNullOrWhiteSpace(_whisperLang.Text) ? "auto" : _whisperLang.Text.Trim();

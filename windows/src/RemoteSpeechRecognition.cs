@@ -28,20 +28,24 @@ namespace Aegis.Windows
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    if (onStatus != null) onStatus("Microphone on. Audio from this session goes to " + new Uri(settings.TranscriptionUrl).Host + ".");
+                    result.ErrorKind = "microphone";
                     wav = SpeechHardware.CaptureVoice(SpeechHardware.ResolveDeviceIndex(settings.SpeechMicrophoneName),
-                        settings.RecordingSeconds, () => token.IsCancellationRequested, onLevel);
+                        settings.RecordingSeconds, () => token.IsCancellationRequested, onLevel, delegate
+                        {
+                            if (onStatus != null) onStatus("Listening. Audio from this session goes to " + new Uri(settings.TranscriptionUrl).Host + ".");
+                        });
                     token.ThrowIfCancellationRequested();
-                    if (onStatus != null) onStatus("Microphone off. Transcribing audio remotely.");
+                    result.ErrorKind = "transcription";
+                    if (onStatus != null) onStatus("Thinking. Transcribing recorded audio.");
                     var watch = Stopwatch.StartNew();
                     try { result.Transcript = Transcription.Send(settings, _key, wav, token); }
                     finally { result.TranscriptionMilliseconds = watch.ElapsedMilliseconds; }
                     if (result.Transcript.Length == 0) throw new InvalidOperationException("The provider returned no transcript.");
+                    result.ErrorKind = "none";
                 }
                 catch (Exception error)
                 {
                     if (token.IsCancellationRequested) return;
-                    result.ErrorKind = "transcription";
                     result.ErrorMessage = error is InvalidOperationException ? error.Message : "Remote transcription failed.";
                 }
                 finally { if (wav != null) Array.Clear(wav, 0, wav.Length); }

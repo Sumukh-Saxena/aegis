@@ -198,7 +198,7 @@ object StateJson {
 
     fun deviceToJson(d: DeviceSettings): JSONObject = JSONObject()
         .put("DeviceId", d.deviceId).put("DeviceName", d.deviceName).put("VoiceName", d.voiceName)
-        .put("SpeakingRate", d.speakingRate).put("Volume", d.volume)
+        .put("SpeakingRate", d.speakingRate).put("Volume", d.volume).put("SpeechMuted", d.speechMuted)
         .put("CommunicationStyle", d.communicationStyle).put("QuietStartMinute", d.quietStartMinute)
         .put("QuietEndMinute", d.quietEndMinute).put("SpeakReminders", d.speakReminders)
         .put("ActivityEnabled", d.activityEnabled).put("ActivitySampleSeconds", d.activitySampleSeconds)
@@ -575,6 +575,7 @@ object StateJson {
         d.deviceName = o.str("DeviceName", d.deviceName)
         d.voiceName = o.str("VoiceName")
         d.speakingRate = o.intg("SpeakingRate")
+        d.speechMuted = o.bool("SpeechMuted", false)
         d.volume = o.intg("Volume", 85)
         d.communicationStyle = o.str("CommunicationStyle", "Direct")
         d.quietStartMinute = o.intg("QuietStartMinute", 22 * 60)
