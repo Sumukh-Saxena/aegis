@@ -24,8 +24,8 @@ object UiStyle {
     const val BG = 0xFF0B1220.toInt()
     const val SURFACE = 0xFF121B2E.toInt()
     const val BORDER = 0xFF22314C.toInt()
-    const val PRIMARY = 0xFF3B82F6.toInt()
-    const val PRIMARY_SOFT = 0xFF152A4D.toInt()
+    const val PRIMARY = 0xFF60DFED.toInt()
+    const val PRIMARY_SOFT = 0xFF132D3C.toInt()
     const val TEXT = 0xFFE8EEF8.toInt()
     const val MUTED = 0xFF95A6C2.toInt()
     const val SUCCESS = 0xFF5EE39A.toInt()
@@ -54,7 +54,7 @@ object UiStyle {
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg(color, stroke, 10f, context)
-            val p = context.dp(12)
+            val p = context.dp(16)
             setPadding(p, p, p, p)
         }
 
@@ -98,7 +98,7 @@ object UiStyle {
             text = label
             isAllCaps = false
             textSize = 13f
-            setTextColor(0xFFFFFFFF.toInt())
+            setTextColor(BG)
             background = cardBg(PRIMARY, PRIMARY, 8f, context)
             setPadding(context.dp(12), context.dp(7), context.dp(12), context.dp(7))
             minimumHeight = context.dp(36)

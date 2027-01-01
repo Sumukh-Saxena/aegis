@@ -125,7 +125,7 @@ namespace Aegis.Windows
         private readonly TextBox _syncPassphrase = new TextBox();
         private readonly TextBox _syncPeerUrl = new TextBox();
 
-        public SettingsForm(LocalStore store, object stateGate)
+        public SettingsForm(LocalStore store, object stateGate, string section = null)
         {
             _store = store;
             _stateGate = stateGate;
@@ -140,12 +140,12 @@ namespace Aegis.Windows
             AutoScaleMode = AutoScaleMode.Font;
             Font = Ui.BodyFont;
             StartPosition = FormStartPosition.CenterParent;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
             MinimizeBox = false;
             ShowInTaskbar = false;
             ClientSize = new Size(760, 640);
-            MinimumSize = new Size(700, 560);
+            MinimumSize = new Size(540, 420);
             Padding = new Padding(10);
 
             _tabs = new TabControl();
@@ -156,7 +156,10 @@ namespace Aegis.Windows
             _tabs.TabPages.Add(BuildVoiceTab());
             _tabs.TabPages.Add(BuildAiTab());
             _tabs.TabPages.Add(BuildTranscriptionTab());
+            _tabs.TabPages.Add(BuildCalendarSettingsTab());
             _tabs.TabPages.Add(BuildSyncTab());
+            foreach (TabPage page in _tabs.TabPages)
+                if (page.Text == section) _tabs.SelectedTab = page;
 
             FlowLayoutPanel buttons = new FlowLayoutPanel();
             buttons.Dock = DockStyle.Bottom;
@@ -213,8 +216,8 @@ namespace Aegis.Windows
             table.AutoScroll = true;
             table.ColumnCount = 2;
             table.Padding = new Padding(14, 12, 14, 12);
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 380));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 39));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 61));
             return table;
         }
 
@@ -229,7 +232,8 @@ namespace Aegis.Windows
             caption.Anchor = AnchorStyles.Left;
             caption.Margin = new Padding(0, 7, 8, 4);
             table.Controls.Add(caption, 0, row);
-            control.Anchor = AnchorStyles.Left;
+            table.SizeChanged += delegate { caption.MaximumSize = new Size(Math.Max(55, (int)((table.ClientSize.Width - 55) * .39)), 0); };
+            control.Anchor = control is TextBox || control is ComboBox ? AnchorStyles.Left | AnchorStyles.Right : AnchorStyles.Left;
             control.Margin = new Padding(0, 4, 0, 4);
             table.Controls.Add(control, 1, row);
         }
@@ -249,7 +253,8 @@ namespace Aegis.Windows
             Label hint = new Label();
             hint.Text = text;
             hint.AutoSize = true;
-            hint.MaximumSize = new Size(620, 0);
+            hint.MaximumSize = new Size(470, 0);
+            table.SizeChanged += delegate { hint.MaximumSize = new Size(Math.Max(80, table.ClientSize.Width - 58), 0); };
             hint.ForeColor = Color.DimGray;
             hint.Margin = new Padding(0, 10, 0, 4);
             AddControl(table, hint);
@@ -489,7 +494,7 @@ namespace Aegis.Windows
 
         private TabPage BuildAiTab()
         {
-            TabPage page = NewTab("AI & Google");
+            TabPage page = NewTab("AI & Voice");
             TableLayoutPanel table = NewTable();
             _llmEnabled.Text = "Enable optional AI assistance (OpenAI-compatible endpoint)";
             _llmEnabled.AutoSize = true;
@@ -608,6 +613,7 @@ namespace Aegis.Windows
                         BeginInvoke(new Action(delegate
                         {
                             discoverOllama.Enabled = true;
+                            if (models == null || models.Length == 0) _fallbackEnabled.Checked = false;
                             Ui.Info(this, message);
                             if (models != null && models.Length > 0 && Array.IndexOf(models, _fallbackModel.Text.Trim()) < 0)
                                 _fallbackModel.Text = models[0];
@@ -623,6 +629,21 @@ namespace Aegis.Windows
             _councilUseLlm.AutoSize = true;
             AddControl(table, _councilUseLlm);
             AddHint(table, "The API key is encrypted on this device. The daily limit covers chat and the Council advisor.");
+            return page;
+        }
+
+        private TabPage BuildCalendarSettingsTab()
+        {
+            TabPage page = NewTab("Calendar");
+            TableLayoutPanel table = NewTable();
+            AddHint(table, "Google Calendar uses read-only access. Create a Desktop app OAuth client in Google Cloud Console after enabling Calendar API and adding your Google account as a test user.");
+            var cloud = new LinkLabel { Text = "Open Google Cloud Console", AutoSize = true };
+            cloud.LinkClicked += delegate
+            {
+                try { System.Diagnostics.Process.Start("https://console.cloud.google.com/apis/credentials"); }
+                catch (System.ComponentModel.Win32Exception) { Ui.Info(this, "Open console.cloud.google.com/apis/credentials in your browser."); }
+            };
+            AddControl(table, cloud);
             _googleClientId.Width = 340;
             AddRow(table, "Google OAuth client ID", _googleClientId);
             _googleClientSecret.Width = 340;
@@ -630,7 +651,7 @@ namespace Aegis.Windows
             AddRow(table, "Google OAuth client secret", _googleClientSecret);
             _googleCalendarId.Width = 340;
             AddRow(table, "Google calendar ID", _googleCalendarId);
-            AddHint(table, "Google Calendar is read-only and optional. In Google Cloud Console: create a project, enable the Google Calendar API, configure the OAuth consent screen (add your own Google account as a test user), then create an OAuth client ID of type 'Desktop app'. Paste the client ID and secret here, save, then use Connect Google on the Calendar tab. A browser will open for consent; Aegis receives the redirect on 127.0.0.1. Only events from the last 7 days to the next 30 days are imported.");
+            AddHint(table, "Leave the calendar ID as primary for your main calendar. Save these fields and choose Connect Google in Workspace > Calendar to authorize in your browser.");
             return page;
         }
 

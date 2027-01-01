@@ -125,7 +125,9 @@ namespace Aegis.Windows
             _transcript.SelectionStart = _transcript.TextLength;
             _transcript.SelectionLength = 0;
             _transcript.SelectionColor = ReadableTranscriptColor(color);
-            _transcript.AppendText(speaker + ": " + (text ?? "") + Environment.NewLine + Environment.NewLine);
+            _transcript.AppendText(speaker + Environment.NewLine);
+            _transcript.SelectionColor = UiTheme.Text;
+            _transcript.AppendText((text ?? "") + Environment.NewLine + Environment.NewLine);
             _transcript.SelectionStart = _transcript.TextLength;
             _transcript.ScrollToCaret();
         }
@@ -144,6 +146,7 @@ namespace Aegis.Windows
         {
             if (IsDisposed || _statusLabel == null) return;
             _statusLabel.Text = Truncate(text, 220);
+            _statusLabel.ToolTipText = text ?? "";
         }
 
         private void PostStatus(string text)
@@ -556,8 +559,7 @@ namespace Aegis.Windows
                             taskId = suggestion.Task.Id;
                         }
                         message = FocusCoach.Start(_store.Device, title, taskId, minutes, now);
-                        _store.SaveDevice();
-                    }
+                        }
                 }
                 else if (action == "pause") message = FocusCoach.Pause(_store.Device, now);
                 else if (action == "resume") message = FocusCoach.Resume(_store.Device, now);
@@ -568,15 +570,7 @@ namespace Aegis.Windows
                     _store.SaveState();
                 }
                 else if (action == "cancel") message = FocusCoach.Cancel(_store.Device);
-                if (action != "start" || message.StartsWith("Focus session started", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (action != "complete") _store.SaveDevice();
-                }
-                else
-                {
-                    // A no-op message (already running) should not persist intermediate state changes.
-                    _store.SaveDevice();
-                }
+                _store.SaveDevice();
             }
             AppendTranscript("Aegis", message, Color.Black);
             SetStatus(message);
@@ -628,7 +622,7 @@ namespace Aegis.Windows
             lock (_stateGate) { enabled = _store.Device.LlmEnabled; }
             if (!enabled)
             {
-                Ui.Info(this, "Optional AI assistance is off. Enable it in Settings > AI & Google (for example a local Ollama or LM Studio server). All local features work without it.");
+                Ui.Info(this, "Optional AI assistance is off. Enable it in Settings > AI & Voice. All local features work without it.");
                 return;
             }
             _input.Clear();
@@ -783,6 +777,7 @@ namespace Aegis.Windows
                 ParsedCommand fallback = _conversation.Parse(offlineText, now);
                 if (fallback.Intent != CommandIntent.Unknown)
                 {
+                    AppendTranscript("Connection", error + " Using offline commands.", UiTheme.Warn);
                     CommandOutcome outcome;
                     lock (_stateGate)
                     {
@@ -1051,13 +1046,13 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         // Settings, sync server, sync client
         // ----------------------------------------------------------------------------------------
-        private void OpenSettings()
+        private void OpenSettings(string section = null)
         {
             CancelDialogue();
             _dialogueHistory.Clear();
             _followUpArmed = false;
             StopRecognition();
-            using (SettingsForm form = new SettingsForm(_store, _stateGate))
+            using (SettingsForm form = new SettingsForm(_store, _stateGate, section))
             {
                 if (form.ShowDialog(this) != DialogResult.OK) return;
             }
@@ -1228,8 +1223,14 @@ namespace Aegis.Windows
             }
             if (clientId.Length == 0 || clientSecret.Length == 0)
             {
-                Ui.Info(this, "Google Calendar is not configured yet.\n\nOpen Settings > AI & Google and enter your OAuth client ID and client secret (an OAuth client of type 'Desktop app' from Google Cloud Console, with the Google Calendar API enabled). Only read-only calendar access is requested. See docs/GOOGLE_CALENDAR.md.");
-                return;
+                OpenSettings("Calendar");
+                lock (_stateGate)
+                {
+                    clientId = (_store.Device.GoogleClientId ?? "").Trim();
+                    clientSecret = _store.Secrets.GoogleClientSecret ?? "";
+                    calendarId = _store.Device.GoogleCalendarId;
+                }
+                if (clientId.Length == 0 || clientSecret.Length == 0) return;
             }
             if (MessageBox.Show(this, "Aegis will open your default browser to ask for read-only access to your Google Calendar. The sign-in redirect is received only on 127.0.0.1 on this PC. Continue?", "Connect Google Calendar", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
             _googleBusy = true;
@@ -1293,7 +1294,7 @@ namespace Aegis.Windows
             {
                 if (!_store.Device.GoogleConnected)
                 {
-                    Ui.Info(this, "Google Calendar is not connected. Press Connect Google first after entering your OAuth client ID and secret in Settings > AI & Google.");
+                    Ui.Info(this, "Google Calendar is not connected. Press Connect Google first after entering your OAuth client ID and secret in Settings > Calendar.");
                     return;
                 }
                 clientId = (_store.Device.GoogleClientId ?? "").Trim();

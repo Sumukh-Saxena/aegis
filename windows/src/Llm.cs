@@ -33,13 +33,11 @@ namespace Aegis.Windows
         {
             if (!IsConfigured) throw new InvalidOperationException("Set an AI endpoint and model in Settings.");
             var serializer = new JavaScriptSerializer();
-            var payload = new
-            {
-                model = _model,
-                messages = new[] { new { role = "system", content = systemPrompt }, new { role = "user", content = userPrompt } },
-                max_tokens = maxTokens,
-                stream = false
+            var payload = new Dictionary<string, object> {
+                { "model", _model }, { "messages", new[] { new { role = "system", content = systemPrompt }, new { role = "user", content = userPrompt } } },
+                { "stream", false }
             };
+            SetCompletionBudget(payload, maxTokens);
             var root = Request("/chat/completions", serializer.Serialize(payload));
             var first = At(ArrayAt(root, "choices").FirstOrDefault());
             var message = At(Value(first, "message"));
@@ -70,7 +68,8 @@ namespace Aegis.Windows
                 token.ThrowIfCancellationRequested();
                 bool stream = settings.LlmStreaming && !settings.LlmNativeTools;
                 var payload = new Dictionary<string, object> { { "model", _model }, { "messages", messages },
-                    { "max_tokens", 500 }, { "stream", stream } };
+                    { "stream", stream } };
+                SetCompletionBudget(payload, 500);
                 if (settings.LlmNativeTools) payload["tools"] = DialogueTools.Definitions();
                 var response = Request("/chat/completions", serializer.Serialize(payload), token, stream ? onStreaming : null);
                 var message = At(Value(At(ArrayAt(response, "choices").FirstOrDefault()), "message"));
@@ -126,6 +125,15 @@ namespace Aegis.Windows
             throw new InvalidOperationException("The conversation exceeded its local tool limit.");
         }
 
+        private bool IsGroq { get { return String.Equals(_baseUrl, AiProviders.GroqBaseUrl, StringComparison.OrdinalIgnoreCase); } }
+
+        private void SetCompletionBudget(Dictionary<string, object> payload, int maxTokens)
+        {
+            bool reasoning = IsGroq && _model.StartsWith("openai/gpt-oss-", StringComparison.Ordinal);
+            payload[IsGroq ? "max_completion_tokens" : "max_tokens"] = reasoning ? Math.Max(256, maxTokens) : maxTokens;
+            if (reasoning) payload["reasoning_effort"] = "low";
+        }
+
         private static string Unwrap(string text)
         {
             const string fence = "```";
@@ -146,6 +154,8 @@ namespace Aegis.Windows
 
         public void TestConnection()
         {
+            if (IsGroq && !DiscoverModels().Contains(_model))
+                throw new InvalidOperationException("Groq authentication succeeded. Choose a model from Discover models.");
             Complete("This is a connection test.", "Reply with OK.", 32);
         }
 
@@ -166,7 +176,7 @@ namespace Aegis.Windows
             var request = (HttpWebRequest)WebRequest.Create(_baseUrl + path);
             request.Method = payload == null ? "GET" : "POST";
             request.AllowAutoRedirect = false;
-            request.Proxy = null;
+            if (AiProviders.IsLoopbackUrl(_baseUrl)) request.Proxy = null;
             request.Accept = "application/json";
             request.Timeout = TimeoutMs;
             request.ReadWriteTimeout = TimeoutMs;
@@ -240,7 +250,17 @@ namespace Aegis.Windows
                 using (var response = error.Response as HttpWebResponse)
                     if (response != null) throw HttpError((int)response.StatusCode, response.Headers["Retry-After"]);
                 if ((error.Status == WebExceptionStatus.Timeout || deadline.ElapsedMilliseconds >= TimeoutMs)) throw new InvalidOperationException("The AI request timed out.");
-                throw new InvalidOperationException("Could not reach the configured AI endpoint.");
+                string reason;
+                switch (error.Status)
+                {
+                    case WebExceptionStatus.NameResolutionFailure: reason = "DNS could not resolve the provider hostname."; break;
+                    case WebExceptionStatus.ProxyNameResolutionFailure: reason = "DNS could not resolve the configured proxy."; break;
+                    case WebExceptionStatus.TrustFailure: reason = "The provider certificate could not be trusted. Check the system clock and certificate store."; break;
+                    case WebExceptionStatus.SecureChannelFailure: reason = "TLS handshake failed. The provider requires a compatible TLS connection."; break;
+                    case WebExceptionStatus.ConnectFailure: reason = "Connection refused or unreachable."; break;
+                    default: reason = "Connection failed (" + error.Status + ")."; break;
+                }
+                throw new InvalidOperationException(new Uri(_baseUrl).Host + ": " + reason);
             }
             catch (IOException)
             {
@@ -260,7 +280,10 @@ namespace Aegis.Windows
                 QuotaUntil[_baseUrl] = DateTime.UtcNow.AddSeconds(Math.Max(30, Math.Min(86400, seconds)));
                 return new InvalidOperationException("The AI provider reported a quota, rate limit, or credit limit (HTTP " + status + ").");
             }
-            if (status == 401 || status == 403) return new InvalidOperationException("The AI provider denied access. Check your API key and permissions.");
+            if (status == 401) return new InvalidOperationException("HTTP 401: API key missing or rejected.");
+            if (status == 403) return new InvalidOperationException("HTTP 403: API key or organization lacks access.");
+            if (status == 404) return new InvalidOperationException("HTTP 404: Endpoint or model not found. Verify the base URL and discover available models.");
+            if (status == 400 || status == 422) return new InvalidOperationException("HTTP " + status + ": Provider rejected the request. Check model compatibility and disable native tools if unsupported.");
             if (status == 408 || status == 504) return new InvalidOperationException("The AI request timed out at the provider.");
             return new InvalidOperationException("The AI provider returned HTTP " + status + ". Check the base URL and model.");
         }

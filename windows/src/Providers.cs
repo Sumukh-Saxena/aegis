@@ -110,6 +110,9 @@ namespace Aegis.Windows
             if (!AiProviders.IsLoopbackUrl(settings.LlmFallbackBaseUrl))
                 throw new InvalidOperationException(primaryError + " Local fallback is only allowed on localhost or 127.0.0.1.");
 
+            if (!OllamaDiscovery.HasInstalledModel(settings.LlmFallbackBaseUrl, settings.LlmFallbackModel))
+                throw new InvalidOperationException(primaryError + " Local fallback skipped: the selected Ollama model is unavailable.");
+
             DeviceSettings local = LocalStore.Deserialize<DeviceSettings>(LocalStore.Serialize(settings));
             local.LlmBaseUrl = settings.LlmFallbackBaseUrl.Trim();
             local.LlmModel = settings.LlmFallbackModel.Trim();
@@ -123,7 +126,7 @@ namespace Aegis.Windows
                 DialogueReply reply = fallback.Converse(snapshot, local, question, history, delegate { return true; }, token, onStreaming);
                 reply.UsedFallback = true;
                 reply.Provider = fallback.ModelName;
-                reply.FallbackNotice = "Primary AI unavailable. Using local fallback model " + fallback.ModelName + ".";
+                reply.FallbackNotice = primaryError + " Using local model " + fallback.ModelName + ".";
                 return reply;
             }
             catch (InvalidOperationException fallbackError)
@@ -166,6 +169,12 @@ namespace Aegis.Windows
     /// <summary>Discovers already-installed local Ollama models. It never downloads or pulls models.</summary>
     public static class OllamaDiscovery
     {
+        public static bool HasInstalledModel(string baseUrl, string model)
+        {
+            try { return DiscoverModels(baseUrl).Contains(model.Trim(), StringComparer.OrdinalIgnoreCase); }
+            catch (InvalidOperationException) { return false; }
+        }
+
         public static string[] DiscoverModels(string baseUrl)
         {
             string url = (baseUrl ?? "").Trim();
@@ -205,6 +214,8 @@ namespace Aegis.Windows
                         foreach (object raw in models)
                         {
                             var item = LlmClient.At(raw);
+                            var capabilities = LlmClient.Value(item, "capabilities") as object[];
+                            if (capabilities != null && !capabilities.Contains("completion")) continue;
                             string name = LlmClient.Value(item, "name") as string;
                             if (String.IsNullOrWhiteSpace(name)) name = LlmClient.Value(item, "model") as string;
                             if (!String.IsNullOrWhiteSpace(name)) names.Add(name.Trim());
@@ -241,6 +252,24 @@ namespace Aegis.Windows
         public static bool IsEndpoint(string value)
         {
             return LlmClient.IsValidEndpoint(value);
+        }
+
+        private static bool RequiresTerms(HttpWebResponse response)
+        {
+            try
+            {
+                using (var reader = new StreamReader(response.GetResponseStream()))
+                {
+                    char[] buffer = new char[4096];
+                    int count = reader.ReadBlock(buffer, 0, buffer.Length);
+                    var root = LlmClient.At(new JavaScriptSerializer().DeserializeObject(new String(buffer, 0, count)));
+                    string code = LlmClient.Value(LlmClient.At(LlmClient.Value(root, "error")), "code") as string;
+                    return code != null && code.IndexOf("terms", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch (IOException) { return false; }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
         }
 
         public static byte[] Synthesize(DeviceSettings settings, LocalSecrets secrets, string text)
@@ -333,8 +362,10 @@ namespace Aegis.Windows
                             RetryAt[url] = DateTime.UtcNow.AddSeconds(Math.Max(30, Math.Min(86400, seconds)));
                             throw new InvalidOperationException("Cloud voice quota or rate limit reached.");
                         }
+                        if ((status == 400 || status == 403) && RequiresTerms(response))
+                            throw new InvalidOperationException("Groq Orpheus requires model terms acceptance (HTTP " + status + "). Open Groq Console > Models, accept the Orpheus terms, then test again.");
                         if (status == 401 || status == 403)
-                            throw new InvalidOperationException("Cloud voice access was denied. Check your API key.");
+                            throw new InvalidOperationException("Cloud voice access denied (HTTP " + status + "). Check the API key and model permissions.");
                         if (status == 408 || status == 504 || error.Status == WebExceptionStatus.Timeout)
                             throw new InvalidOperationException("Cloud voice request timed out.");
                         if (status != 0)

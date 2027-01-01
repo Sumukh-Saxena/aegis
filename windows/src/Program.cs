@@ -18,6 +18,8 @@ namespace Aegis.Windows
         [STAThread]
         private static void Main(string[] args)
         {
+            // The Framework compiler targets legacy TLS defaults. Use TLS 1.2 for HTTPS providers.
+            System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
             bool startInBackground = false;
             if (args != null)
             {

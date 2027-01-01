@@ -764,7 +764,7 @@ namespace Aegis.Windows
             if (String.IsNullOrWhiteSpace(device.TtsVoice)) device.TtsVoice = "troy";
             device.LlmFallbackBaseUrl = AiProviders.OllamaBaseUrl;
             device.LlmFallbackModel = AiProviders.OllamaRecommendedModel;
-            device.LlmFallbackEnabled = true;
+            device.LlmFallbackEnabled = false;
             if (enableTranscription)
             {
                 device.TranscriptionUrl = AiProviders.GroqSttUrl;

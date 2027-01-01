@@ -72,7 +72,7 @@ Aegis requests only `https://www.googleapis.com/auth/calendar.readonly` — it n
 3. Configure the **OAuth consent screen** (External → Testing; add your own Gmail address as a test user).
 4. Create Credentials → **OAuth client ID** → Application type: **Desktop app**.
 5. Copy the **Client ID** and **Client Secret**.
-6. In Aegis (**Settings → AI & Google**), paste the Client ID, Client Secret, and Calendar ID (`primary` by default). Secrets are stored encrypted locally with Windows DPAPI.
+6. In Aegis (**Settings → Calendar**), paste the Client ID, Client Secret, and Calendar ID (`primary` by default). Secrets are stored encrypted locally with Windows DPAPI.
 7. On the **Calendar** tab, click **Connect Google**. Your browser opens for consent using **OAuth 2.0 + PKCE (S256)**, redirects back to `http://127.0.0.1:<port>/` with CSRF state verification, and imports events from your configured window (default: past 7 days to next 30 days).
 
 ### Android (Official Google Identity Services `AuthorizationClient`)
@@ -103,7 +103,7 @@ Both Windows and Android can run an encrypted peer-to-peer LAN sync server (no c
 
 ## 6. Conversational AI and voice
 
-Start a voice session from **Push to talk**, the Windows tray action or hotkey, or the Android tile. The app gives a capture cue and shows when the microphone is active. Press the voice button again to cancel. **Read reply** repeats the last response, **Edit transcript** lets you correct what Aegis heard, and **Voice diagnostics** shows the provider, microphone, recognition time, AI time, intent, tools, and errors for the current session.
+Start a voice session from **Mic**, the Windows tray action or hotkey, or the Android tile. The app gives a capture cue and shows when the microphone is active. Press the voice button again to cancel. Under **Actions**, **Read reply** repeats the last response, **Edit transcript** lets you correct what Aegis heard, and **Voice diagnostics** shows the provider, microphone, recognition time, AI time, intent, tools, and errors for the current session.
 
 ### First launch
 
@@ -128,9 +128,16 @@ Interventions escalate from a notification to a direct warning and then speech i
 - Set a dedicated transcription key, or explicitly allow key reuse when both URLs point to Groq. **Record and transcribe a test phrase** on Windows or **Start or cancel microphone test** on Android uses the microphone and selected endpoint. Remote audio stays in memory in Aegis. Local Whisper uses a temporary WAV and removes it after processing.
 - Set a recording timeout and a daily transcription limit. An optional 4–15 second follow-up capture starts once after a successful spoken reply while Aegis has focus. The default is off. Review uncertain transcripts and use the microphone again to retry after an error.
 
+### Diagnose Groq and Ollama
+
+- Use `https://api.groq.com/openai/v1` as the Groq reasoning base URL. **Test connection** checks the key, lists models available to the account, and sends a short request to the selected model. Windows uses TLS 1.2.
+- **HTTP 401** means the key is missing or rejected. **HTTP 403** indicates an access or permission problem. **HTTP 404** indicates a missing endpoint or model. DNS, TLS, certificate and connection errors are reported separately from HTTP responses.
+- Test Whisper in **Transcription** on Windows or **Speech transcription** in Android Settings. Test Orpheus separately with **Test cloud voice**. If Groq reports that Orpheus terms are required, open [Groq Console models](https://console.groq.com/docs/models) and review the model’s terms before retrying. Native synthesis is available without cloud voice.
+- Use **Check installed Ollama models** to find compatible chat models on the device. Aegis checks that the selected model is installed before falling back. If the local server is stopped or the model is absent, Aegis skips it and continues with offline commands when they can handle the request.
+
 ### Choose conversational reasoning
 
-- In **AI & Google**, enable optional AI and choose a preset or enter a custom OpenAI-compatible base URL and model. **Discover models** lists models where supported. **Test connection** sends a fixed test message using the selected model.
+- In **AI & Voice**, enable optional AI and choose a preset or enter a custom OpenAI-compatible base URL and model. **Discover models** lists models where supported. **Test connection** sends a fixed test message using the selected model.
 - The reasoning provider is independent of transcription. Turn on **Allow the reasoning provider to receive voice transcripts** to use it for speech. The Android app can contact hosted providers directly.
 - **Minimal context** is enabled by default. Turn it off and choose the data to share with individual tools. **Include recent conversation turns** separately enables a bounded in-memory history. Changing Settings clears that history.
 - Enable **Use native function calling** for compatible models. Structured JSON mode supports models without native function calling and can stream replies. The app limits the number of tool rounds and previews task creation, progress, rescheduling, work blocks, recurring pauses, and memory changes before saving them.

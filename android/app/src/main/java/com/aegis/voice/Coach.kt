@@ -588,7 +588,7 @@ object Onboarding {
         if (device.ttsVoice.isBlank()) device.ttsVoice = "troy"
         device.llmFallbackBaseUrl = AiProviders.OLLAMA_BASE_URL
         device.llmFallbackModel = AiProviders.OLLAMA_RECOMMENDED_MODEL
-        device.llmFallbackEnabled = true
+        device.llmFallbackEnabled = false
         if (enableTranscription) {
             device.transcriptionUrl = AiProviders.GROQ_STT_URL
             device.transcriptionModel = AiProviders.GROQ_STT_MODEL

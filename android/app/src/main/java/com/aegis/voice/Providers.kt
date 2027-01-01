@@ -68,6 +68,9 @@ object AiRouter {
         check(AiProviders.isLoopbackUrl(settings.llmFallbackBaseUrl)) {
             "$primaryError Local fallback is only allowed on localhost or 127.0.0.1."
         }
+        check(OllamaDiscovery.hasInstalledModel(settings.llmFallbackBaseUrl, settings.llmFallbackModel)) {
+            "$primaryError Local fallback skipped: the selected Ollama model is unavailable."
+        }
         val local = settings.copy()
         local.llmBaseUrl = settings.llmFallbackBaseUrl.trim()
         local.llmModel = settings.llmFallbackModel.trim()
@@ -80,7 +83,7 @@ object AiRouter {
             return fallback.converse(snapshot, local, question, history, { true }, active, onStreaming).copy(
                 usedFallback = true,
                 provider = fallback.modelName,
-                fallbackNotice = "Primary AI unavailable. Using local fallback model ${fallback.modelName}.")
+                fallbackNotice = "$primaryError Using local model ${fallback.modelName}.")
         } catch (error: IllegalStateException) {
             check(active()) { "Cancelled." }
             error("$primaryError Local fallback failed: ${error.message}")
@@ -114,6 +117,9 @@ object AiRouter {
 
 /** Discovers already-installed local Ollama models. It never downloads or pulls models. */
 object OllamaDiscovery {
+    fun hasInstalledModel(baseUrl: String, model: String): Boolean =
+        runCatching { discoverModels(baseUrl).any { it.equals(model.trim(), true) } }.getOrDefault(false)
+
     fun discoverModels(baseUrl: String): List<String> {
         val url = baseUrl.trim()
         check(AiProviders.isLoopbackUrl(url)) { "Ollama discovery is only allowed on localhost or 127.0.0.1." }
@@ -146,6 +152,8 @@ object OllamaDiscovery {
             val names = mutableListOf<String>()
             for (i in 0 until models.length()) {
                 val item = models.optJSONObject(i) ?: continue
+                val capabilities = item.optJSONArray("capabilities")
+                if (capabilities != null && (0 until capabilities.length()).none { capabilities.optString(it) == "completion" }) continue
                 val name = item.optString("name").ifBlank { item.optString("model") }.trim()
                 if (name.isNotEmpty()) names.add(name)
             }
@@ -210,7 +218,20 @@ object GroqSpeech {
                 retryAt[url] = System.currentTimeMillis() + seconds.coerceIn(30, 86400) * 1000
                 error("Cloud voice quota or rate limit reached.")
             }
-            if (status == 401 || status == 403) error("Cloud voice access was denied. Check your API key.")
+            if (status == 400 || status == 403) {
+                val requiresTerms = runCatching {
+                    connection.errorStream?.bufferedReader()?.use { reader ->
+                        val buffer = CharArray(4096)
+                        val length = reader.read(buffer)
+                        JSONObject(String(buffer, 0, length)).optJSONObject("error")
+                            ?.optString("code")?.contains("terms", ignoreCase = true) == true
+                    } == true
+                }.getOrDefault(false)
+                check(!requiresTerms) {
+                    "Groq Orpheus requires model terms acceptance (HTTP $status). Open Groq Console > Models, accept the Orpheus terms, then test again."
+                }
+            }
+            if (status == 401 || status == 403) error("Cloud voice access denied (HTTP $status). Check the API key and model permissions.")
             if (status == 408 || status == 504) error("Cloud voice request timed out.")
             check(status == 200) { "Cloud voice returned HTTP $status." }
             val output = ByteArrayOutputStream()

@@ -96,6 +96,11 @@ class ConversationTest {
                 exchange.close()
             }
         }
+        server.createContext("/api/tags") { exchange ->
+            val response = """{"models":[{"name":"mock/local","capabilities":["completion"]}]}""".toByteArray()
+            exchange.sendResponseHeaders(200, response.size.toLong())
+            exchange.responseBody.use { it.write(response) }
+        }
         server.createContext("/local/chat/completions") { exchange ->
             val authorization = exchange.requestHeaders.getFirst("Authorization")
             exchange.requestBody.use { it.readBytes() }
@@ -134,6 +139,11 @@ class ConversationTest {
                 "What should I do?", emptyList(), { false }) {}
             assertEquals("Local reply", localOnly.text)
             assertTrue(localOnly.usedFallback)
+            settings.llmFallbackModel = "missing"
+            val missing = runCatching {
+                AiRouter.converse(newState(), settings, LocalSecrets(), "What should I do?", emptyList(), { false }) {}
+            }.exceptionOrNull()
+            assertTrue(missing?.message.orEmpty().contains("Local fallback skipped"))
             assertEquals(2, calls.get())
             val slow = LlmClient(endpoint + "/slow", "mock/model", "").apply { timeoutMs = 150 }
             assertTrue(runCatching { slow.testConnection() }.exceptionOrNull()?.message.orEmpty().contains("timed out"))

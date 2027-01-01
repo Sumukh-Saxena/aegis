@@ -10,7 +10,7 @@ namespace Aegis.Windows
     /// <summary>Main window: UI construction, layout and read-only refresh rendering.</summary>
     public sealed partial class MainForm : Form
     {
-        private readonly LocalStore _store = new LocalStore();
+        private readonly LocalStore _store;
         private readonly object _stateGate = new object();
         private readonly SpeechService _speech = new SpeechService();
         private readonly ActivitySampler _sampler = new ActivitySampler();
@@ -24,19 +24,21 @@ namespace Aegis.Windows
         private string _voiceMicrophone = "System default", _voiceProvider = "", _voiceTranscript = "", _voiceIntent = "", _voiceTools = "", _voiceError = "";
         private long _voiceTranscriptionMs, _voiceLlmMs;
 
-        private TabControl _tabs;
+        private Panel _workspace;
+        private Panel[] _workspacePages;
+        private ToolStripMenuItem _workspaceMenu;
+        private static readonly string[] WorkspaceNames = { "Dashboard", "Tasks", "Projects & goals", "Calendar", "Plan", "Memory", "Activity", "Insights" };
         private NotifyIcon _tray;
         private System.Windows.Forms.Timer _timer;
         private bool _allowClose;
 
         // Now tab
         private Label _focusLabel;
-        private Label _focusDetailLabel;
-        private Button _focusStartButton, _focusQuick15Button, _focusQuick45Button;
-        private Button _focusPauseButton, _focusResumeButton, _focusBreakButton, _focusCompleteButton, _focusCancelButton;
+        private Label _focusDetailLabel, _focusCountdown, _nextTitle, _nextDetail, _timeline, _weeklyCapacity, _warnings;
+        private Button _focusStartButton;
+        private Button _focusPauseButton, _focusResumeButton, _focusCompleteButton;
         private Button _todayToggleButton, _weekToggleButton;
         private bool _nowShowToday, _nowShowWeek;
-        private TextBox _nowSummary;
         private RichTextBox _transcript;
         private TextBox _input;
         private StatusStrip _statusStrip;
@@ -77,8 +79,11 @@ namespace Aegis.Windows
 
         public MainForm() : this(false) { }
 
-        public MainForm(bool startInBackground)
+        public MainForm(bool startInBackground) : this(startInBackground, new LocalStore()) { }
+
+        internal MainForm(bool startInBackground, LocalStore store)
         {
+            _store = store;
             _startInBackground = startInBackground;
             _store.Load();
             lock (_stateGate)
@@ -87,9 +92,9 @@ namespace Aegis.Windows
                 if (RecurrenceEngine.Materialize(_store.State, now, 7) > 0) _store.SaveState();
                 if (StateQuery.PruneOldActivities(_store.State, now) > 0) _store.SaveState();
             }
-            Text = "Aegis — personal secretary (offline-first)";
+            Text = "Aegis";
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(900, 620);
+            MinimumSize = new Size(560, 440);
             Size = new Size(1140, 780);
             Font = new Font("Segoe UI", 9.5f);
             AutoScaleMode = AutoScaleMode.Font;
@@ -110,7 +115,7 @@ namespace Aegis.Windows
             FormClosing += MainForm_FormClosing;
             UpdateSyncServer();
             RefreshAll();
-            AppendTranscript("Aegis", "Ready. Your data stays on this PC unless you choose to sync. The microphone is off; Push to talk opens it for one phrase only.\n\nTry: 'add task revise notes tomorrow 5pm for 30 minutes in project Thesis', 'what should I focus on', 'morning briefing', 'council: should I take on another project this month?', 'remember that I prefer deep work in the morning'.\n\nType 'help' for all commands.", Color.DarkSlateBlue);
+            AppendTranscript("Aegis", "Ready. Ask a question or press Mic to start a voice turn.", UiTheme.Text);
             if (_startInBackground)
             {
                 Shown += delegate { Hide(); };
@@ -137,58 +142,65 @@ namespace Aegis.Windows
             TableLayoutPanel root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
             root.ColumnCount = 1;
-            root.RowCount = 3;
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            root.RowCount = 4;
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            ToolStrip toolbar = new ToolStrip();
-            toolbar.Dock = DockStyle.Fill;
-            toolbar.GripStyle = ToolStripGripStyle.Hidden;
-            toolbar.Font = Font;
-            AddToolButton(toolbar, "Push to talk (Ctrl+Shift+V)", delegate { StartPushToTalk(); });
-            AddToolButton(toolbar, "Morning briefing", delegate { ShowBriefing(BriefingKind.Morning); });
-            AddToolButton(toolbar, "Evening briefing", delegate { ShowBriefing(BriefingKind.Evening); });
-            AddToolButton(toolbar, "Weekly review", delegate { ShowBriefing(BriefingKind.Weekly); });
-            AddToolButton(toolbar, "Sync now", delegate { SyncNow(); });
-            AddToolButton(toolbar, "Stop speech", delegate { StopSpeech(); });
-            AddToolButton(toolbar, "Settings", delegate { OpenSettings(); });
+            MenuStrip navigation = new MenuStrip { Dock = DockStyle.Fill, GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(8, 5, 8, 5) };
+            var brand = new ToolStripLabel("AEGIS") { Font = new Font("Segoe UI Semibold", 13) };
+            navigation.Items.Add(brand);
+            _workspaceMenu = new ToolStripMenuItem("Dashboard");
+            for (int index = 0; index < WorkspaceNames.Length; index++)
+            {
+                int target = index;
+                AddMenuAction(_workspaceMenu, WorkspaceNames[index], delegate { ShowWorkspace(target); });
+            }
+            var actions = new ToolStripMenuItem("Actions");
+            AddMenuAction(actions, "Read reply", delegate { Speak(_lastSpokenReply, true); });
+            AddMenuAction(actions, "Stop speech", delegate { StopSpeech(); });
+            AddMenuAction(actions, "Edit transcript", delegate { EditVoiceTranscript(); });
+            AddMenuAction(actions, "Voice diagnostics", delegate { ShowVoiceDiagnostics(); });
+            AddMenuAction(actions, "Ask AI directly", delegate { AskAiButton(); });
+            actions.DropDownItems.Add(new ToolStripSeparator());
+            AddMenuAction(actions, "Morning briefing", delegate { ShowBriefing(BriefingKind.Morning); });
+            AddMenuAction(actions, "Evening briefing", delegate { ShowBriefing(BriefingKind.Evening); });
+            AddMenuAction(actions, "Weekly review", delegate { ShowBriefing(BriefingKind.Weekly); });
+            actions.DropDownItems.Add(new ToolStripSeparator());
+            AddMenuAction(actions, "Sync now", delegate { SyncNow(); });
+            AddMenuAction(actions, "Back up or restore", delegate { BackupRestore(); });
+            AddMenuAction(actions, "Import roadmap", delegate { ImportRoadmap(); });
+            navigation.Items.AddRange(new ToolStripItem[] { _workspaceMenu, actions });
+            MainMenuStrip = navigation;
 
-            _tabs = new TabControl();
-            _tabs.Dock = DockStyle.Fill;
-            _tabs.TabPages.Add(BuildNowTab());
-            _tabs.TabPages.Add(BuildTasksTab());
-            _tabs.TabPages.Add(BuildProjectsGoalsTab());
-            _tabs.TabPages.Add(BuildCalendarTab());
-            _tabs.TabPages.Add(BuildPlanTab());
-            _tabs.TabPages.Add(BuildMemoryTab());
-            _tabs.TabPages.Add(BuildActivityTab());
-            _tabs.TabPages.Add(BuildInsightsTab());
+            _workspace = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Tag = UiTheme.Bg };
+            _workspacePages = new[] { BuildNowTab(), BuildTasksTab(), BuildProjectsGoalsTab(), BuildCalendarTab(),
+                BuildPlanTab(), BuildMemoryTab(), BuildActivityTab(), BuildInsightsTab() };
+            foreach (var page in _workspacePages) page.Dock = DockStyle.Fill;
+            ShowWorkspace(0);
+            Disposed += delegate
+            {
+                foreach (var page in _workspacePages)
+                    if (!page.IsDisposed) page.Dispose();
+            };
 
             _statusStrip = new StatusStrip();
             _statusStrip.Dock = DockStyle.Fill;
             _statusStrip.SizingGrip = false;
+            _statusStrip.ShowItemToolTips = true;
             _statusLabel = new ToolStripStatusLabel();
             _statusLabel.Spring = true;
             _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
             _statusLabel.Text = "Ready. Microphone is off.";
             _statusStrip.Items.Add(_statusLabel);
 
-            root.Controls.Add(toolbar, 0, 0);
-            root.Controls.Add(_tabs, 0, 1);
-            root.Controls.Add(_statusStrip, 0, 2);
+            root.Controls.Add(navigation, 0, 0);
+            root.Controls.Add(_workspace, 0, 1);
+            root.Controls.Add(BuildComposer(), 0, 2);
+            root.Controls.Add(_statusStrip, 0, 3);
             Controls.Add(root);
-        }
-
-        private static void AddToolButton(ToolStrip toolbar, string text, EventHandler handler)
-        {
-            ToolStripButton button = new ToolStripButton();
-            button.Text = text;
-            button.DisplayStyle = ToolStripItemDisplayStyle.Text;
-            button.AutoSize = true;
-            button.Click += handler;
-            toolbar.Items.Add(button);
-            toolbar.Items.Add(new ToolStripSeparator());
         }
 
         private static Button MakeButton(string text, EventHandler handler)
@@ -273,155 +285,156 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         // Now tab
         // ----------------------------------------------------------------------------------------
-        private TabPage BuildNowTab()
+        private void ShowWorkspace(int index)
         {
-            TabPage page = new TabPage("Now");
-            page.Padding = new Padding(8);
-            TableLayoutPanel layout = new TableLayoutPanel();
-            layout.Dock = DockStyle.Fill;
-            layout.ColumnCount = 1;
-            layout.RowCount = 5;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 158));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 190));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
+            var page = _workspacePages[index];
+            if (page.Parent != _workspace)
+            {
+                _workspace.SuspendLayout();
+                _workspace.Controls.Clear();
+                _workspace.Controls.Add(page);
+                _workspace.ResumeLayout();
+            }
+            _workspaceMenu.Text = WorkspaceNames[index];
+        }
 
-            Panel focusPanel = new Panel();
-            focusPanel.Dock = DockStyle.Fill;
-            focusPanel.Padding = new Padding(12, 8, 12, 6);
-            focusPanel.BackColor = UiTheme.Surface;
-            TableLayoutPanel focusLayout = new TableLayoutPanel();
-            focusLayout.Dock = DockStyle.Fill;
-            focusLayout.ColumnCount = 1;
-            focusLayout.RowCount = 3;
-            focusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-            focusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-            focusLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
-            Label badge = new Label();
-            badge.Text = "DO THIS NOW";
-            badge.Dock = DockStyle.Fill;
-            badge.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-            badge.ForeColor = UiTheme.Primary;
-            badge.TextAlign = ContentAlignment.MiddleLeft;
-            _focusLabel = new Label();
-            _focusLabel.Dock = DockStyle.Fill;
-            _focusLabel.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
-            _focusLabel.ForeColor = UiTheme.Text;
-            _focusLabel.TextAlign = ContentAlignment.MiddleLeft;
-            _focusLabel.AutoEllipsis = true;
-            _focusLabel.Text = "What deserves attention now?";
-            _focusDetailLabel = new Label();
-            _focusDetailLabel.Dock = DockStyle.Fill;
-            _focusDetailLabel.ForeColor = UiTheme.Muted;
-            _focusDetailLabel.TextAlign = ContentAlignment.MiddleLeft;
-            _focusDetailLabel.AutoEllipsis = true;
-            FlowLayoutPanel focusButtons = new FlowLayoutPanel();
-            focusButtons.Dock = DockStyle.Fill;
-            focusButtons.WrapContents = false;
-            focusButtons.BackColor = UiTheme.Surface;
-            _focusStartButton = MakeButton("Start focus 25", delegate { FocusButtonAction("start", 25); });
-            _focusQuick15Button = MakeButton("15 min", delegate { FocusButtonAction("start", 15); });
-            _focusQuick45Button = MakeButton("45 min", delegate { FocusButtonAction("start", 45); });
-            _focusPauseButton = MakeButton("Pause", delegate { FocusButtonAction("pause", 0); });
-            _focusResumeButton = MakeButton("Resume", delegate { FocusButtonAction("resume", 0); });
-            _focusBreakButton = MakeButton("Take 5-min break", delegate { FocusButtonAction("break", 5); });
-            _focusCompleteButton = MakeButton("Complete focus", delegate { FocusButtonAction("complete", 0); });
-            _focusCancelButton = MakeButton("Cancel", delegate { FocusButtonAction("cancel", 0); });
-            focusButtons.Controls.AddRange(new Control[] { _focusStartButton, _focusQuick15Button, _focusQuick45Button,
-                _focusPauseButton, _focusResumeButton, _focusBreakButton, _focusCompleteButton, _focusCancelButton });
-            focusLayout.Controls.Add(badge, 0, 0);
-            focusLayout.Controls.Add(_focusLabel, 0, 1);
-            focusLayout.Controls.Add(focusButtons, 0, 2);
-            focusPanel.Controls.Add(focusLayout);
-            // Detail is shown in the summary text; keep _focusDetailLabel attached for accessibility text.
-            _focusDetailLabel.Visible = false;
+        private static void AddMenuAction(ToolStripMenuItem menu, string name, Action action)
+        {
+            menu.DropDownItems.Add(name, null, delegate { action(); });
+        }
 
-            Panel summaryPanel = new Panel();
-            summaryPanel.Dock = DockStyle.Fill;
-            _nowSummary = new TextBox();
-            _nowSummary.Dock = DockStyle.Fill;
-            _nowSummary.Multiline = true;
-            _nowSummary.ReadOnly = true;
-            _nowSummary.ScrollBars = ScrollBars.Vertical;
-            _nowSummary.Font = new Font("Segoe UI", 9.5f);
-            _nowSummary.BackColor = UiTheme.Surface;
-            _nowSummary.ForeColor = UiTheme.Text;
-            _nowSummary.BorderStyle = BorderStyle.FixedSingle;
-            FlowLayoutPanel nowControls = new FlowLayoutPanel();
-            nowControls.Dock = DockStyle.Bottom;
-            nowControls.Height = 32;
-            nowControls.BackColor = UiTheme.Bg;
-            _todayToggleButton = MakeButton("Today ▾", delegate { _nowShowToday = !_nowShowToday; RefreshAll(); });
-            _weekToggleButton = MakeButton("This week ▾", delegate { _nowShowWeek = !_nowShowWeek; RefreshAll(); });
-            nowControls.Controls.Add(_todayToggleButton);
-            nowControls.Controls.Add(_weekToggleButton);
-            summaryPanel.Controls.Add(_nowSummary);
-            summaryPanel.Controls.Add(nowControls);
-
-            _transcript = new RichTextBox();
-            _transcript.Dock = DockStyle.Fill;
-            _transcript.ReadOnly = true;
-            _transcript.BorderStyle = BorderStyle.FixedSingle;
-            _transcript.Font = new Font("Segoe UI", 10f);
-            _transcript.BackColor = UiTheme.Surface;
-            _transcript.ForeColor = UiTheme.Text;
-            _transcript.DetectUrls = false;
-
-            TableLayoutPanel inputRow = new TableLayoutPanel();
-            inputRow.Dock = DockStyle.Fill;
-            inputRow.ColumnCount = 2;
-            inputRow.RowCount = 1;
-            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
-            _input = new TextBox();
-            _input.Dock = DockStyle.Fill;
-            _input.Font = new Font("Segoe UI", 10f);
+        private TableLayoutPanel BuildComposer()
+        {
+            var row = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, Padding = new Padding(8, 6, 12, 6) };
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            for (int index = 0; index < 3; index++) row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _input = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 12), AccessibleName = "Message Aegis", Margin = new Padding(4, 8, 4, 4) };
             _input.KeyDown += delegate(object sender, KeyEventArgs args)
             {
-                if (args.KeyCode == Keys.Enter)
-                {
-                    args.SuppressKeyPress = true;
-                    RunCommand(_input.Text, false);
-                }
+                if (args.KeyCode != Keys.Enter) return;
+                args.SuppressKeyPress = true;
+                ShowWorkspace(0);
+                RunCommand(_input.Text, false);
             };
-            Button run = new Button();
-            run.Text = "Run";
-            run.Dock = DockStyle.Fill;
-            run.Click += delegate { RunCommand(_input.Text, false); };
-            inputRow.Controls.Add(_input, 0, 0);
-            inputRow.Controls.Add(run, 1, 0);
+            row.Controls.Add(_input, 0, 0);
+            row.Controls.Add(MakeButton("Send", delegate { ShowWorkspace(0); RunCommand(_input.Text, false); }), 1, 0);
+            row.Controls.Add(MakeButton("Mic", delegate { ShowWorkspace(0); StartPushToTalk(); }), 2, 0);
+            row.Controls.Add(MakeButton("Settings", delegate { OpenSettings(); }), 3, 0);
+            return row;
+        }
 
-            FlowLayoutPanel actions = ButtonBar(
-                MakeButton("Push to talk", delegate { StartPushToTalk(); }),
-                MakeButton("Ask AI", delegate { AskAiButton(); }),
-                MakeButton("Read reply", delegate { Speak(_lastSpokenReply, true); }),
-                MakeButton("Voice diagnostics", delegate { ShowVoiceDiagnostics(); }),
-                MakeButton("Edit transcript", delegate { EditVoiceTranscript(); }),
-                MakeButton("Morning", delegate { ShowBriefing(BriefingKind.Morning); }),
-                MakeButton("Evening", delegate { ShowBriefing(BriefingKind.Evening); }),
-                MakeButton("Weekly", delegate { ShowBriefing(BriefingKind.Weekly); }),
-                MakeButton("Sync now", delegate { SyncNow(); }),
-                MakeButton("Stop speech", delegate { StopSpeech(); }),
-                MakeButton("Backup / restore", delegate { BackupRestore(); }),
-                MakeButton("Import roadmap", delegate { ImportRoadmap(); }),
-                MakeButton("Settings", delegate { OpenSettings(); }));
+        private static TableLayoutPanel DashboardCard(string caption)
+        {
+            var card = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1, Padding = new Padding(14, 9, 14, 12), Margin = new Padding(5) };
+            card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            card.Controls.Add(DashboardLabel(caption, 9, UiTheme.Primary, true));
+            card.SizeChanged += delegate
+            {
+                int width = Math.Max(40, card.ClientSize.Width - card.Padding.Horizontal - 8);
+                foreach (Label label in card.Controls.OfType<Label>()) label.MaximumSize = new Size(width, 0);
+            };
+            return card;
+        }
 
-            layout.Controls.Add(focusPanel, 0, 0);
-            layout.Controls.Add(summaryPanel, 0, 1);
-            layout.Controls.Add(_transcript, 0, 2);
-            layout.Controls.Add(inputRow, 0, 3);
-            layout.Controls.Add(actions, 0, 4);
-            page.Controls.Add(layout);
+        private static Label DashboardLabel(string text, float size, Color color, bool heading = false)
+        {
+            return new Label { Text = text, AutoSize = true, Dock = DockStyle.Top,
+                Margin = new Padding(3, 4, 3, 4), MaximumSize = new Size(390, 0),
+                Font = new Font(heading ? "Segoe UI Semibold" : "Segoe UI", size), ForeColor = color };
+        }
+
+        private Panel BuildNowTab()
+        {
+            var page = new Panel { Tag = UiTheme.Bg };
+            var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(8), Tag = UiTheme.Bg };
+            var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, Tag = UiTheme.Bg };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
+
+            var focus = DashboardCard("DO THIS NOW");
+            focus.Tag = UiTheme.PrimarySoft;
+            _focusLabel = DashboardLabel("", 23, UiTheme.Text, true);
+            _focusCountdown = DashboardLabel("", 19, UiTheme.Primary, true);
+            _focusDetailLabel = DashboardLabel("", 10, UiTheme.Muted);
+            focus.Controls.Add(_focusLabel);
+            focus.Controls.Add(_focusCountdown);
+            focus.Controls.Add(_focusDetailLabel);
+            _focusStartButton = MakeButton("Start focus", delegate { FocusButtonAction("start", 25); });
+            _focusPauseButton = MakeButton("Pause", delegate { FocusButtonAction("pause", 0); });
+            _focusResumeButton = MakeButton("Resume", delegate { FocusButtonAction("resume", 0); });
+            _focusCompleteButton = MakeButton("Finish", delegate { FocusButtonAction("complete", 0); });
+            var focusMenu = new ContextMenuStrip();
+            focusMenu.Items.Add("Start 15-minute focus", null, delegate { FocusButtonAction("start", 15); });
+            focusMenu.Items.Add("Start 45-minute focus", null, delegate { FocusButtonAction("start", 45); });
+            focusMenu.Items.Add("Take a 5-minute break", null, delegate { FocusButtonAction("break", 5); });
+            focusMenu.Items.Add("Cancel focus session", null, delegate { FocusButtonAction("cancel", 0); });
+            var secondary = MakeButton("Focus options", delegate { });
+            secondary.Click += delegate
+            {
+                focusMenu.Items[0].Enabled = _focusStartButton.Visible;
+                focusMenu.Items[1].Enabled = _focusStartButton.Visible;
+                focusMenu.Items[3].Enabled = !_focusStartButton.Visible;
+                focusMenu.Show(secondary, new Point(0, secondary.Height));
+            };
+            var buttons = ButtonBar(_focusStartButton, _focusPauseButton, _focusResumeButton, _focusCompleteButton, secondary);
+            buttons.Dock = DockStyle.Top;
+            buttons.AutoSize = true;
+            buttons.WrapContents = true;
+            focus.Controls.Add(buttons);
+
+            var next = DashboardCard("NEXT COMMITMENT");
+            _nextTitle = DashboardLabel("", 16, UiTheme.Text, true);
+            _nextDetail = DashboardLabel("", 10, UiTheme.Muted);
+            next.Controls.Add(_nextTitle);
+            next.Controls.Add(_nextDetail);
+            var timeline = DashboardCard("TODAY");
+            _timeline = DashboardLabel("", 11, UiTheme.Text);
+            _todayToggleButton = MakeButton("Full schedule", delegate { _nowShowToday = !_nowShowToday; RefreshAll(); });
+            timeline.Controls.Add(_timeline);
+            timeline.Controls.Add(_todayToggleButton);
+            var weekly = DashboardCard("WEEKLY CAPACITY");
+            _weeklyCapacity = DashboardLabel("", 11, UiTheme.Text);
+            _warnings = DashboardLabel("", 10, UiTheme.Warn);
+            _weekToggleButton = MakeButton("Weekly details", delegate { _nowShowWeek = !_nowShowWeek; RefreshAll(); });
+            weekly.Controls.Add(_weeklyCapacity);
+            weekly.Controls.Add(_warnings);
+            weekly.Controls.Add(_weekToggleButton);
+
+            var conversation = DashboardCard("CONVERSATION");
+            _transcript = new RichTextBox { Dock = DockStyle.Top, Height = 166, ReadOnly = true, BorderStyle = BorderStyle.None,
+                Font = new Font("Segoe UI", 11), DetectUrls = false, AccessibleName = "Conversation transcript" };
+            conversation.Controls.Add(_transcript);
+            int columns = 0;
+            Action arrange = delegate
+            {
+                int desired = viewport.ClientSize.Width >= TextRenderer.MeasureText(new string('M', 75), Font).Width ? 2 : 1;
+                if (columns == desired) return;
+                columns = desired;
+                grid.SuspendLayout();
+                grid.Controls.Clear();
+                grid.ColumnCount = columns;
+                grid.Controls.Add(focus, 0, 0);
+                grid.Controls.Add(next, columns == 2 ? 1 : 0, columns == 2 ? 0 : 1);
+                grid.Controls.Add(timeline, 0, columns == 2 ? 1 : 2);
+                grid.Controls.Add(weekly, columns == 2 ? 1 : 0, columns == 2 ? 1 : 3);
+                grid.Controls.Add(conversation, 0, columns == 2 ? 2 : 4);
+                grid.SetColumnSpan(conversation, columns);
+                grid.ResumeLayout();
+            };
+            viewport.Controls.Add(grid);
+            page.Controls.Add(viewport);
+            viewport.SizeChanged += delegate { arrange(); };
+            arrange();
             return page;
         }
 
         // ----------------------------------------------------------------------------------------
         // Tasks tab
         // ----------------------------------------------------------------------------------------
-        private TabPage BuildTasksTab()
+        private Panel BuildTasksTab()
         {
-            TabPage page = new TabPage("Tasks");
+            var page = new Panel();
             page.Padding = new Padding(8);
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
@@ -487,9 +500,9 @@ namespace Aegis.Windows
             return panel;
         }
 
-        private TabPage BuildProjectsGoalsTab()
+        private Panel BuildProjectsGoalsTab()
         {
-            TabPage page = new TabPage("Projects & Goals");
+            var page = new Panel();
             page.Padding = new Padding(8);
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
@@ -526,16 +539,16 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         // Calendar tab
         // ----------------------------------------------------------------------------------------
-        private TabPage BuildCalendarTab()
+        private Panel BuildCalendarTab()
         {
-            TabPage page = new TabPage("Calendar");
+            var page = new Panel();
             page.Padding = new Padding(8);
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
             layout.ColumnCount = 1;
             layout.RowCount = 3;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             FlowLayoutPanel bar = ButtonBar(
@@ -547,7 +560,10 @@ namespace Aegis.Windows
                 MakeButton("Delete event", delegate { DeleteEvent(); }));
 
             _googleStatus = new Label();
-            _googleStatus.Dock = DockStyle.Fill;
+            bar.AutoSize = true;
+            _googleStatus.AutoSize = true;
+            _googleStatus.Dock = DockStyle.Top;
+            layout.SizeChanged += delegate { _googleStatus.MaximumSize = new Size(Math.Max(80, layout.Width - 10), 0); };
             _googleStatus.TextAlign = ContentAlignment.MiddleLeft;
             _googleStatus.ForeColor = Color.DimGray;
 
@@ -565,9 +581,9 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         // Plan tab
         // ----------------------------------------------------------------------------------------
-        private TabPage BuildPlanTab()
+        private Panel BuildPlanTab()
         {
-            TabPage page = new TabPage("Plan (7 days)");
+            var page = new Panel();
             page.Padding = new Padding(8);
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
@@ -595,9 +611,9 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         // Memory tab
         // ----------------------------------------------------------------------------------------
-        private TabPage BuildMemoryTab()
+        private Panel BuildMemoryTab()
         {
-            TabPage page = new TabPage("Memory");
+            var page = new Panel();
             page.Padding = new Padding(8);
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
@@ -632,9 +648,9 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         // Activity tab
         // ----------------------------------------------------------------------------------------
-        private TabPage BuildActivityTab()
+        private Panel BuildActivityTab()
         {
-            TabPage page = new TabPage("Activity");
+            var page = new Panel();
             page.Padding = new Padding(8);
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
@@ -707,9 +723,9 @@ namespace Aegis.Windows
         // ----------------------------------------------------------------------------------------
         // Insights tab
         // ----------------------------------------------------------------------------------------
-        private TabPage BuildInsightsTab()
+        private Panel BuildInsightsTab()
         {
-            TabPage page = new TabPage("Insights & Decisions");
+            var page = new Panel();
             page.Padding = new Padding(8);
             TableLayoutPanel layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
@@ -794,75 +810,35 @@ namespace Aegis.Windows
                 timeLine = "About " + snapshot.DoThisNow.Minutes + " min remaining";
             else
                 timeLine = snapshot.DoThisNow.Detail;
-            _focusLabel.Text = title + (timeLine.Length > 0 ? "  —  " + timeLine : "");
+            _focusLabel.Text = title;
+            _focusCountdown.Text = timeLine;
             _focusDetailLabel.Text = snapshot.DoThisNow.Detail;
             bool idle = focus.State != "active" && focus.State != "paused" && focus.State != "break";
-            _focusStartButton.Enabled = idle;
-            _focusQuick15Button.Enabled = idle;
-            _focusQuick45Button.Enabled = idle;
-            _focusPauseButton.Enabled = focus.State == "active";
-            _focusResumeButton.Enabled = focus.State == "paused" || focus.State == "break";
-            _focusBreakButton.Text = focus.State == "break" ? "On break" : "Take 5-min break";
-            _focusBreakButton.Enabled = focus.State == "active" || focus.State == "paused" || idle;
-            _focusCompleteButton.Enabled = !idle;
-            _focusCancelButton.Enabled = !idle;
+            _focusStartButton.Visible = idle;
+            _focusPauseButton.Visible = focus.State == "active";
+            _focusResumeButton.Visible = focus.State == "paused" || focus.State == "break";
+            _focusCompleteButton.Visible = !idle;
         }
 
         private void RefreshNowSummaryLocked(long now)
         {
-            AegisState state = _store.State;
-            NowSnapshot snapshot = NowBriefing.Build(state, _store.Device, now);
-            StringBuilder sb = new StringBuilder();
-            sb.AppendLine("NEXT COMMITMENT");
-            sb.AppendLine("  " + snapshot.NextCommitment.Title + (snapshot.NextCommitment.Time.Length > 0 ? "  ·  " + snapshot.NextCommitment.Time : ""));
-            if (snapshot.NextCommitment.Detail.Length > 0) sb.AppendLine("  " + snapshot.NextCommitment.Detail);
-            sb.AppendLine();
-            sb.AppendLine("PRESSING ISSUES");
-            if (snapshot.PressingIssues.Count == 0) sb.AppendLine("  Nothing pressing right now.");
-            else foreach (NowItem issue in snapshot.PressingIssues.Take(3))
-            {
-                sb.AppendLine("  ! " + issue.Title);
-                sb.AppendLine("    " + issue.Detail);
-            }
-            sb.AppendLine();
-            sb.AppendLine("WEEKLY FOCUS");
-            sb.AppendLine("  " + snapshot.Weekly.Message);
-            sb.AppendLine();
-            sb.AppendLine("TODAY" + (_nowShowToday ? " — remaining schedule" : " — collapsed"));
-            if (_nowShowToday)
-            {
-                if (snapshot.TodayItems.Count == 0) sb.AppendLine("  Nothing else scheduled today.");
-                else foreach (NowItem item in snapshot.TodayItems)
-                    sb.AppendLine("  " + item.Title + "  ·  " + item.Detail);
-            }
-            else if (snapshot.TodayItems.Count > 0)
-                sb.AppendLine("  Next: " + snapshot.TodayItems[0].Title + "  ·  " + snapshot.TodayItems[0].Detail);
-            sb.AppendLine();
-            sb.AppendLine("THIS WEEK" + (_nowShowWeek ? " — workload and upcoming" : " — collapsed"));
-            if (_nowShowWeek)
-            {
-                foreach (NowItem item in snapshot.ThisWeekItems)
-                    sb.AppendLine("  " + item.Title + "  ·  " + item.Detail);
-            }
-            else if (snapshot.ThisWeekItems.Count > 0)
-                sb.AppendLine("  " + snapshot.ThisWeekItems[0].Detail);
-            sb.AppendLine();
-            DeviceSettings device = _store.Device;
-            sb.AppendLine("Open tasks: " + StateQuery.OpenTasks(state).Count
-                + " · Active projects: " + state.Projects.Count(p => p.IsActive)
-                + " · Active goals: " + state.Goals.Count(g => g.IsActive)
-                + " · Memories: " + state.Memories.Count(m => !m.Deleted));
-            sb.AppendLine("Google Calendar: " + (device.GoogleConnected
-                ? "connected" + (device.LastGoogleSyncAt > 0 ? ", last sync " + TimeUtil.FormatDateTime(device.LastGoogleSyncAt) : "")
-                : (String.IsNullOrWhiteSpace(device.GoogleClientId) ? "not configured" : "not connected"))
-                + " · Sync: " + (_syncServer != null && _syncServer.Running ? "listening on port " + _syncServer.Port : "off")
-                + " · Activity tracking: " + (device.ActivityEnabled ? "on" : "off"));
-            sb.AppendLine("AI assistance: " + (device.LlmEnabled ? "enabled (" + device.LlmModel + " at " + device.LlmBaseUrl + ")" : "off (optional)")
-                + " · Local fallback: " + (device.LlmFallbackEnabled ? device.LlmFallbackModel + " at " + device.LlmFallbackBaseUrl : "off")
-                + " · Cloud voice: " + (device.UseCloudTts ? device.TtsModel + " (" + device.TtsVoice + ")" : "off"));
-            _nowSummary.Text = sb.ToString();
-            if (_todayToggleButton != null) _todayToggleButton.Text = _nowShowToday ? "Today ▴" : "Today ▾";
-            if (_weekToggleButton != null) _weekToggleButton.Text = _nowShowWeek ? "This week ▴" : "This week ▾";
+            NowSnapshot snapshot = NowBriefing.Build(_store.State, _store.Device, now);
+            _nextTitle.Text = snapshot.NextCommitment.Title;
+            _nextDetail.Text = String.Join(Environment.NewLine, new[] { snapshot.NextCommitment.Time, snapshot.NextCommitment.Detail }
+                .Where(value => !String.IsNullOrWhiteSpace(value)).ToArray());
+            _timeline.Text = snapshot.TodayItems.Count == 0 ? "Nothing else scheduled today." :
+                String.Join(Environment.NewLine, snapshot.TodayItems.Take(_nowShowToday ? Int32.MaxValue : 4)
+                    .Select(item => item.Title + "  ·  " + item.Detail).ToArray());
+            _todayToggleButton.Visible = snapshot.TodayItems.Count > 4;
+            _todayToggleButton.Text = _nowShowToday ? "Show less" : "Full schedule";
+            _weeklyCapacity.Text = snapshot.Weekly.Message + Environment.NewLine
+                + String.Join(Environment.NewLine, snapshot.ThisWeekItems.Take(_nowShowWeek ? Int32.MaxValue : 1)
+                    .Select(item => item.Detail).ToArray());
+            _warnings.Text = String.Join(Environment.NewLine, snapshot.PressingIssues.Take(3)
+                .Select(item => item.Title + "  ·  " + item.Detail).ToArray());
+            _warnings.Visible = _warnings.Text.Length > 0;
+            _weekToggleButton.Visible = snapshot.ThisWeekItems.Count > 1;
+            _weekToggleButton.Text = _nowShowWeek ? "Show less" : "Weekly details";
         }
 
         private void RefreshTasksLocked(long now)
@@ -934,7 +910,7 @@ namespace Aegis.Windows
             DeviceSettings device = _store.Device;
             string google;
             if (device.GoogleConnected) google = "Google Calendar: connected (read-only)" + (device.LastGoogleSyncAt > 0 ? ", last sync " + TimeUtil.FormatDateTime(device.LastGoogleSyncAt) : ", not synced yet");
-            else if (String.IsNullOrWhiteSpace(device.GoogleClientId) || String.IsNullOrWhiteSpace(_store.Secrets.GoogleClientSecret)) google = "Google Calendar: not configured. Add a Google OAuth client ID and secret in Settings > AI & Google, then press Connect Google.";
+            else if (String.IsNullOrWhiteSpace(device.GoogleClientId) || String.IsNullOrWhiteSpace(_store.Secrets.GoogleClientSecret)) google = "Google Calendar: not configured. Add a Google OAuth client ID and secret in Settings > Calendar, then press Connect Google.";
             else google = "Google Calendar: ready to connect. Press Connect Google to open the browser consent page.";
             _googleStatus.Text = google;
 

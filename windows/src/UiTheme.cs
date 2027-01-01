@@ -13,8 +13,8 @@ namespace Aegis.Windows
         public static readonly Color Surface = Color.FromArgb(0x12, 0x1B, 0x2E);
         public static readonly Color SurfaceAlt = Color.FromArgb(0x17, 0x22, 0x38);
         public static readonly Color Border = Color.FromArgb(0x22, 0x31, 0x4C);
-        public static readonly Color Primary = Color.FromArgb(0x3B, 0x82, 0xF6);
-        public static readonly Color PrimarySoft = Color.FromArgb(0x15, 0x2A, 0x4D);
+        public static readonly Color Primary = Color.FromArgb(0x60, 0xDF, 0xED);
+        public static readonly Color PrimarySoft = Color.FromArgb(0x13, 0x2D, 0x3C);
         public static readonly Color Text = Color.FromArgb(0xE8, 0xEE, 0xF8);
         public static readonly Color Muted = Color.FromArgb(0x95, 0xA6, 0xC2);
         public static readonly Color Success = Color.FromArgb(0x5E, 0xE3, 0x9A);
@@ -35,7 +35,7 @@ namespace Aegis.Windows
             if (control is Form || control is TabPage || control is Panel || control is TableLayoutPanel ||
                 control is FlowLayoutPanel || control is SplitContainer)
             {
-                control.BackColor = control is Form ? Bg : surfaceFor(control);
+                control.BackColor = control is Form ? Bg : SurfaceFor(control);
                 control.ForeColor = Text;
             }
             else if (control is TextBox || control is RichTextBox)
@@ -60,12 +60,12 @@ namespace Aegis.Windows
                 button.BackColor = PrimarySoft;
                 button.ForeColor = Text;
                 button.FlatAppearance.BorderColor = Border;
-                button.FlatAppearance.MouseOverBackColor = Primary;
+                button.FlatAppearance.MouseOverBackColor = SurfaceAlt;
             }
             else if (control is CheckBox || control is RadioButton || control is Label)
             {
                 control.BackColor = Color.Transparent;
-                control.ForeColor = Text;
+                if (control.ForeColor.IsSystemColor || control.ForeColor == Color.DimGray) control.ForeColor = Muted;
             }
             else if (control is NumericUpDown || control is ComboBox || control is DateTimePicker)
             {
@@ -88,8 +88,9 @@ namespace Aegis.Windows
             if (control is ToolStrip) ApplyToolItems((ToolStrip)control);
         }
 
-        private static Color surfaceFor(Control control)
+        private static Color SurfaceFor(Control control)
         {
+            if (control.Tag is Color) return (Color)control.Tag;
             if (control is FlowLayoutPanel) return Color.Transparent;
             return Surface;
         }
@@ -98,8 +99,15 @@ namespace Aegis.Windows
         {
             foreach (ToolStripItem item in strip.Items)
             {
-                item.ForeColor = Text;
+                item.ForeColor = item is ToolStripLabel ? Primary : Text;
                 item.BackColor = Surface;
+                var menu = item as ToolStripMenuItem;
+                if (menu != null && menu.HasDropDownItems)
+                {
+                    menu.DropDown.BackColor = Surface;
+                    menu.DropDown.Renderer = strip.Renderer;
+                    ApplyToolItems(menu.DropDown);
+                }
             }
         }
 
@@ -118,6 +126,12 @@ namespace Aegis.Windows
             public override Color ButtonSelectedHighlightBorder { get { return Primary; } }
             public override Color ButtonPressedHighlight { get { return PrimarySoft; } }
             public override Color MenuItemSelected { get { return PrimarySoft; } }
+            public override Color MenuStripGradientBegin { get { return Surface; } }
+            public override Color MenuStripGradientEnd { get { return Surface; } }
+            public override Color ToolStripDropDownBackground { get { return Surface; } }
+            public override Color ImageMarginGradientBegin { get { return Surface; } }
+            public override Color ImageMarginGradientMiddle { get { return Surface; } }
+            public override Color ImageMarginGradientEnd { get { return Surface; } }
             public override Color StatusStripGradientBegin { get { return Surface; } }
             public override Color StatusStripGradientEnd { get { return Surface; } }
         }

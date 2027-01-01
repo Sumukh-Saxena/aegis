@@ -769,13 +769,19 @@ object EntityDialogs {
                     activity.runOnUiThread {
                         if (activity.isDestroyed || !verification.isAttachedToWindow) return@runOnUiThread
                         result.onSuccess { models ->
-                            if (models.isEmpty()) verification.text = "Ollama is running but no models are installed. Aegis never downloads models."
+                            if (models.isEmpty()) {
+                                fallbackEnabled.isChecked = false
+                                verification.text = "Ollama has no compatible installed chat models."
+                            }
                             else {
                                 verification.text = "Installed Ollama models: " + models.joinToString(", ")
                                 AlertDialog.Builder(activity).setTitle("Installed Ollama models (nothing is downloaded)")
                                     .setItems(models.toTypedArray()) { _, index -> fallbackModel.setText(models[index]) }.show()
                             }
-                        }.onFailure { verification.text = it.message ?: "Could not reach Ollama on this device." }
+                        }.onFailure {
+                            fallbackEnabled.isChecked = false
+                            verification.text = it.message ?: "Could not reach Ollama on this device."
+                        }
                     }
                 }.start()
             })
@@ -842,6 +848,8 @@ object EntityDialogs {
         container.addView(UiStyle.muted(activity, "AI receives the current message and local date. Turn off Minimal context to share selected app data. The daily limit covers chat and the Council advisor. Connection tests send a fixed message. Use HTTPS for hosted endpoints."))
         addLabeled("Google Client ID", googleClientId)
         addLabeled("Google Client Secret (encrypted)", googleClientSecret)
+        container.addView(UiStyle.heading(activity, "Google Calendar", 16f))
+        container.addView(UiStyle.muted(activity, "Leave primary for your main calendar. Save and choose Connect Google in Calendar to authorize read-only access through Google Play services."))
         addLabeled("Google Calendar ID", googleCalId)
         container.addView(autoGoogleCheck)
         addLabeled("Google sync interval (minutes)", googleInterval)

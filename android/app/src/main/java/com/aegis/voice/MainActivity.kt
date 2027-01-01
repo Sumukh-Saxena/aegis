@@ -68,7 +68,7 @@ class MainActivity : Activity() {
     private var tone: android.media.ToneGenerator? = null
     private var lastSpokenReply = ""
 
-    private lateinit var tabBar: LinearLayout
+    private lateinit var workspaceButton: android.widget.Button
     private lateinit var contentContainer: LinearLayout
     private lateinit var statusView: TextView
     private var currentTab: Tab = Tab.NOW
@@ -91,7 +91,7 @@ class MainActivity : Activity() {
         app.onSyncStatusChanged = { msg -> runOnUiThread { setStatus(msg) } }
 
         buildShell()
-        addTranscript("Aegis", "Ready. Your data stays on this device unless you choose to sync. Microphone is off until you tap Push to talk.\n\nTry: add task revise notes tomorrow 5pm for 30 minutes; what should I work on now?; morning briefing; remember that I prefer deep work in the morning; help.", UiStyle.PRIMARY)
+        addTranscript("Aegis", "Ready. Ask a question or tap Mic to start a voice turn.", UiStyle.PRIMARY)
         if (app.withState { it.legacyMigrated }) {
             addTranscript("Aegis", "Migrated your previous Aegis tasks and voice settings into the shared offline store.", UiStyle.SUCCESS)
         }
@@ -148,52 +148,24 @@ class MainActivity : Activity() {
             setBackgroundColor(UiStyle.BG)
         }
 
-        // Header bar
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val header = UiStyle.row(this).apply {
             setBackgroundColor(UiStyle.SURFACE)
-            setPadding(dp(12), dp(10), dp(10), dp(8))
+            setPadding(dp(16), dp(8), dp(12), dp(8))
         }
-        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titleCol.addView(TextView(this).apply {
-            text = "Aegis"
-            textSize = 20f
-            setTextColor(UiStyle.TEXT)
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        titleCol.addView(UiStyle.muted(this, "Offline-first personal secretary", 11f))
-        header.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(UiStyle.primaryButton(this, "Speak") { requestVoiceInput() })
+        header.addView(UiStyle.heading(this, "AEGIS", 22f),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        workspaceButton = UiStyle.secondaryButton(this, "Now") {
+            val tabs = Tab.values()
+            AlertDialog.Builder(this).setTitle("Workspace").setItems(tabs.map { it.label }.toTypedArray()) { _, item ->
+                currentTab = tabs[item]
+                workspaceButton.text = currentTab.label
+                renderCurrentTab()
+            }.show()
+        }
+        header.addView(workspaceButton)
         header.addView(UiStyle.spacer(this, 6))
-        header.addView(UiStyle.secondaryButton(this, "Quiet") {
-            conversationTurn++
-            followUpArmed = false
-            stopRecognition()
-            speech.stop()
-            setStatus("Speech stopped.")
-        })
-        header.addView(UiStyle.spacer(this, 6))
-        header.addView(UiStyle.secondaryButton(this, "Settings") { openSettings() })
+        header.addView(UiStyle.secondaryButton(this, "Actions") { showActions() })
         root.addView(header, UiStyle.matchWidth())
-
-        // Tab bar
-        tabBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(UiStyle.SURFACE)
-            setPadding(dp(8), dp(2), dp(8), dp(8))
-        }
-        val tabScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(tabBar)
-        }
-        root.addView(tabScroll, UiStyle.matchWidth())
-
-        // Divider
-        root.addView(View(this).apply {
-            setBackgroundColor(UiStyle.BORDER)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
-        })
 
         // Content area
         contentContainer = LinearLayout(this).apply {
@@ -218,37 +190,103 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
         })
         root.addView(statusView, UiStyle.matchWidth())
+        val composer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(UiStyle.SURFACE)
+            setPadding(dp(12), 0, dp(12), dp(8))
+        }
+        messageInput = UiStyle.textField(this, "Message Aegis").apply {
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setSingleLine(true)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) { sendMessage(); true } else false
+            }
+        }
+        composer.addView(messageInput, UiStyle.matchWidth(4, this))
+        val controls = UiStyle.row(this)
+        addAction(controls, UiStyle.primaryButton(this, "Send") { sendMessage() })
+        addAction(controls, UiStyle.secondaryButton(this, "Mic") {
+            showDashboard()
+            requestVoiceInput()
+        })
+        addAction(controls, UiStyle.secondaryButton(this, "Settings") { openSettings() })
+        composer.addView(controls, UiStyle.matchWidth())
+        root.addView(composer, UiStyle.matchWidth())
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            root.setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
+                val ime = insets.getInsets(android.view.WindowInsets.Type.ime())
+                view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+                insets
+            }
+        }
+        window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         setContentView(root)
-        rebuildTabBar()
     }
 
-    private fun rebuildTabBar() {
-        tabBar.removeAllViews()
-        for (tab in Tab.values()) {
-            val selected = tab == currentTab
-            val chip = TextView(this).apply {
-                text = tab.label
-                textSize = 13f
-                setTypeface(typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
-                setTextColor(if (selected) 0xFFFFFFFF.toInt() else UiStyle.TEXT)
-                background = UiStyle.cardBg(
-                    if (selected) UiStyle.PRIMARY else UiStyle.NEUTRAL_BG,
-                    if (selected) UiStyle.PRIMARY else UiStyle.BORDER,
-                    16f,
-                    this@MainActivity,
-                )
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                setOnClickListener {
-                    currentTab = tab
-                    rebuildTabBar()
-                    renderCurrentTab()
+    private lateinit var messageInput: android.widget.EditText
+
+    private fun sendMessage() {
+        val text = messageInput.text.toString().trim()
+        if (text.isEmpty()) return
+        messageInput.text.clear()
+        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+            .hideSoftInputFromWindow(messageInput.windowToken, 0)
+        showDashboard()
+        runCommand(text, fromVoice = false)
+    }
+
+    private fun showDashboard() {
+        if (currentTab == Tab.NOW) return
+        currentTab = Tab.NOW
+        workspaceButton.text = currentTab.label
+        renderCurrentTab()
+    }
+
+    private fun addAction(row: LinearLayout, view: View) {
+        row.addView(view, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(4)
+        })
+    }
+
+    private fun showActions() {
+        val actions: List<Pair<String, () -> Unit>> = listOf(
+            "Read reply" to { speakConversation(lastSpokenReply) },
+            "Stop speech" to {
+                conversationTurn++
+                followUpArmed = false
+                stopRecognition()
+                speech.stop()
+                setStatus("Speech stopped.")
+            },
+            "Voice diagnostics" to { showVoiceDiagnostics() },
+            "Edit transcript" to {
+                if (voiceTranscript.isNotBlank()) {
+                    stopRecognition()
+                    followUpArmed = false
+                    showVoiceConfirmDialog(listOf(voiceTranscript), null, voiceProvider)
                 }
-            }
-            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = dp(6)
-            }
-            tabBar.addView(chip, lp)
-        }
+            },
+            "Ask AI directly" to {
+                val question = messageInput.text.toString().trim()
+                if (question.isNotEmpty()) {
+                    messageInput.text.clear()
+                    addTranscript("You", question, UiStyle.MUTED)
+                    askAi(question, speakReply = false)
+                } else UiStyle.info(this, "Ask AI", "Enter a question first.")
+            },
+            "Morning briefing" to { showBriefing(BriefingKind.MORNING) },
+            "Evening briefing" to { showBriefing(BriefingKind.EVENING) },
+            "Weekly review" to { showBriefing(BriefingKind.WEEKLY) },
+            "Sync now" to { syncNow() },
+            "Export encrypted backup" to { startExportBackup() },
+            "Restore encrypted backup" to { startImportBackup() },
+            "Import roadmap" to { startImportRoadmap() },
+        )
+        AlertDialog.Builder(this).setTitle("Actions").setItems(actions.map { it.first }.toTypedArray()) { _, index ->
+            actions[index].second()
+        }.show()
     }
 
     private fun renderCurrentTab() {
@@ -275,7 +313,7 @@ class MainActivity : Activity() {
         val focusCard = UiStyle.card(this, UiStyle.PRIMARY_SOFT, UiStyle.BORDER)
         focusCard.addView(UiStyle.badge(this, "DO THIS NOW", UiStyle.PRIMARY, UiStyle.NEUTRAL_BG))
         focusCard.addView(UiStyle.spacer(this, 0, 6))
-        focusCard.addView(UiStyle.heading(this, snapshot.doThisNow.title, 19f))
+        focusCard.addView(UiStyle.heading(this, snapshot.doThisNow.title, 25f))
         fun minutesLeft(milliseconds: Long): Long = (milliseconds + 59999L) / 60000L
         fun focusTime(status: FocusStatus): String = when {
             status.state == "active" && status.isOverrun ->
@@ -290,7 +328,7 @@ class MainActivity : Activity() {
         val timeLine = focusTime(focus)
         if (timeLine.isNotEmpty()) {
             focusCard.addView(UiStyle.spacer(this, 0, 3))
-            val timerLabel = UiStyle.body(this, timeLine, if (focus.isOverrun) UiStyle.WARN else UiStyle.PRIMARY, 14f)
+            val timerLabel = UiStyle.body(this, timeLine, if (focus.isOverrun) UiStyle.WARN else UiStyle.PRIMARY, 21f)
             focusCard.addView(timerLabel)
             if (focus.state == "active" || focus.state == "break") {
                 timerLabel.postDelayed(object : Runnable {
@@ -309,47 +347,32 @@ class MainActivity : Activity() {
             focusCard.addView(UiStyle.body(this, snapshot.doThisNow.detail, UiStyle.TEXT, 12.5f))
         }
         focusCard.addView(UiStyle.spacer(this, 0, 8))
-        val focusButtons = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val focusRow = UiStyle.row(this)
-        when (focus.state) {
-            "active" -> {
-                focusRow.addView(UiStyle.secondaryButton(this, "Pause") { focusAction("pause") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.secondaryButton(this, "Take 5-min break") { focusAction("break") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.primaryButton(this, "Complete focus") { focusAction("complete") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.dangerButton(this, "Cancel") { focusAction("cancel") })
-            }
-            "paused" -> {
-                focusRow.addView(UiStyle.primaryButton(this, "Resume") { focusAction("resume") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.secondaryButton(this, "Take 5-min break") { focusAction("break") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.secondaryButton(this, "Complete focus") { focusAction("complete") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.dangerButton(this, "Cancel") { focusAction("cancel") })
-            }
-            "break" -> {
-                focusRow.addView(UiStyle.primaryButton(this, "Resume now") { focusAction("resume") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.secondaryButton(this, "Complete session") { focusAction("complete") })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.dangerButton(this, "Cancel") { focusAction("cancel") })
-            }
-            else -> {
-                val taskTitle = if (snapshot.doThisNow.kind == "task") snapshot.doThisNow.title else ""
-                focusRow.addView(UiStyle.primaryButton(this, "Start focus (25 min)") { focusAction("start", taskTitle, 25) })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.secondaryButton(this, "15 min") { focusAction("start", taskTitle, 15) })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.secondaryButton(this, "45 min") { focusAction("start", taskTitle, 45) })
-                focusRow.addView(UiStyle.spacer(this, 6))
-                focusRow.addView(UiStyle.secondaryButton(this, "Take 5-min break") { focusAction("break") })
-            }
+        val taskTitle = if (snapshot.doThisNow.kind == "task") snapshot.doThisNow.title else ""
+        val idle = focus.state !in setOf("active", "paused", "break")
+        if (idle) {
+            addAction(focusRow, UiStyle.primaryButton(this, "Start focus") { focusAction("start", taskTitle, 25) })
+        } else {
+            val active = focus.state == "active"
+            addAction(focusRow, UiStyle.secondaryButton(this, if (active) "Pause" else "Resume") {
+                focusAction(if (active) "pause" else "resume")
+            })
+            addAction(focusRow, UiStyle.primaryButton(this, "Finish") { focusAction("complete") })
         }
-        focusButtons.addView(focusRow)
-        focusCard.addView(focusButtons)
+        addAction(focusRow, UiStyle.secondaryButton(this, "More") {
+            val choices: List<Pair<String, () -> Unit>> = if (idle) listOf(
+                "Start 15-minute focus" to { focusAction("start", taskTitle, 15) },
+                "Start 45-minute focus" to { focusAction("start", taskTitle, 45) },
+                "Take a 5-minute break" to { focusAction("break") },
+            ) else listOf(
+                "Take a 5-minute break" to { focusAction("break") },
+                "Cancel focus session" to { focusAction("cancel") },
+            )
+            AlertDialog.Builder(this).setTitle("Focus options").setItems(choices.map { it.first }.toTypedArray()) { _, item ->
+                choices[item].second()
+            }.show()
+        })
+        focusCard.addView(focusRow, UiStyle.matchWidth())
         contentContainer.addView(focusCard, UiStyle.matchWidth(10, this))
 
         // 2. NEXT COMMITMENT — what, when and preparation.
@@ -376,24 +399,21 @@ class MainActivity : Activity() {
         // 5. TODAY — expandable remaining schedule.
         val todayCard = UiStyle.card(this)
         val todayHead = UiStyle.row(this)
-        todayHead.addView(UiStyle.heading(this, "Today (${snapshot.todayItems.size})", 15f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        todayHead.addView(UiStyle.secondaryButton(this, if (showTodayDetails) "Hide" else "Show") {
-            showTodayDetails = !showTodayDetails
-            renderCurrentTab()
-        })
+        todayHead.addView(UiStyle.heading(this, "Today", 15f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (snapshot.todayItems.size > 3) {
+            todayHead.addView(UiStyle.secondaryButton(this, if (showTodayDetails) "Less" else "All") {
+                showTodayDetails = !showTodayDetails
+                renderCurrentTab()
+            })
+        }
         todayCard.addView(todayHead)
-        if (showTodayDetails) {
-            if (snapshot.todayItems.isEmpty()) {
-                todayCard.addView(UiStyle.muted(this, "Nothing else scheduled today."))
-            } else {
-                for (item in snapshot.todayItems) {
-                    todayCard.addView(UiStyle.spacer(this, 0, 4))
-                    todayCard.addView(UiStyle.body(this, item.title, UiStyle.TEXT, 13f))
-                    todayCard.addView(UiStyle.muted(this, item.detail, 11.5f))
-                }
-            }
-        } else if (snapshot.todayItems.isNotEmpty()) {
-            todayCard.addView(UiStyle.muted(this, "Next: " + snapshot.todayItems.first().title + " — " + snapshot.todayItems.first().detail, 12f))
+        if (snapshot.todayItems.isEmpty()) {
+            todayCard.addView(UiStyle.muted(this, "Nothing else scheduled today."))
+        }
+        for (item in if (showTodayDetails) snapshot.todayItems else snapshot.todayItems.take(3)) {
+            todayCard.addView(UiStyle.spacer(this, 0, 4))
+            todayCard.addView(UiStyle.body(this, item.title, UiStyle.TEXT, 13f))
+            todayCard.addView(UiStyle.muted(this, item.detail, 11.5f))
         }
         contentContainer.addView(todayCard, UiStyle.matchWidth(8, this))
 
@@ -401,7 +421,7 @@ class MainActivity : Activity() {
         val weekCard = UiStyle.card(this)
         val weekHead = UiStyle.row(this)
         weekHead.addView(UiStyle.heading(this, "This week", 15f), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        weekHead.addView(UiStyle.secondaryButton(this, if (showWeekDetails) "Hide" else "Show") {
+        weekHead.addView(UiStyle.secondaryButton(this, if (showWeekDetails) "Less" else "All") {
             showWeekDetails = !showWeekDetails
             renderCurrentTab()
         })
@@ -417,67 +437,6 @@ class MainActivity : Activity() {
             weekCard.addView(UiStyle.muted(this, snapshot.thisWeekItems.first().detail, 12f))
         }
         contentContainer.addView(weekCard, UiStyle.matchWidth(10, this))
-
-        // Command input bar
-        val inputCard = UiStyle.card(this)
-        val input = UiStyle.textField(this, "Type a command or question…").apply {
-            imeOptions = EditorInfo.IME_ACTION_SEND
-        }
-        input.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
-                runCommand(input.text.toString(), fromVoice = false)
-                input.text.clear()
-                true
-            } else false
-        }
-        inputCard.addView(input, UiStyle.matchWidth(6, this))
-        val btnRow = UiStyle.row(this)
-        btnRow.addView(UiStyle.primaryButton(this, "Run") {
-            runCommand(input.text.toString(), fromVoice = false)
-            input.text.clear()
-        })
-        btnRow.addView(UiStyle.spacer(this, 6))
-        btnRow.addView(UiStyle.secondaryButton(this, "Push to talk") { requestVoiceInput() })
-        btnRow.addView(UiStyle.spacer(this, 6))
-        btnRow.addView(UiStyle.secondaryButton(this, "Ask AI") {
-            val q = input.text.toString().trim()
-            if (q.isEmpty()) {
-                UiStyle.info(this, "Ask AI", "Type a question first. Optional AI must be enabled in Settings.")
-            } else {
-                input.text.clear()
-                addTranscript("You", q, UiStyle.MUTED)
-                askAi(q, speakReply = false)
-            }
-        })
-        inputCard.addView(btnRow)
-        contentContainer.addView(inputCard, UiStyle.matchWidth(10, this))
-
-        // Quick actions strip
-        val actionsScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val actionsRow = UiStyle.row(this)
-        actionsRow.addView(UiStyle.secondaryButton(this, "Read reply") { speakConversation(lastSpokenReply) })
-        actionsRow.addView(UiStyle.spacer(this, 6))
-        actionsRow.addView(UiStyle.secondaryButton(this, "Voice diagnostics") { showVoiceDiagnostics() })
-        actionsRow.addView(UiStyle.spacer(this, 6))
-        actionsRow.addView(UiStyle.secondaryButton(this, "Edit transcript") {
-            if (voiceTranscript.isNotBlank()) {
-                stopRecognition()
-                followUpArmed = false
-                showVoiceConfirmDialog(listOf(voiceTranscript), null, voiceProvider)
-            }
-        })
-        actionsRow.addView(UiStyle.spacer(this, 6))
-        actionsRow.addView(UiStyle.secondaryButton(this, "Morning") { showBriefing(BriefingKind.MORNING) })
-        actionsRow.addView(UiStyle.spacer(this, 6))
-        actionsRow.addView(UiStyle.secondaryButton(this, "Evening") { showBriefing(BriefingKind.EVENING) })
-        actionsRow.addView(UiStyle.spacer(this, 6))
-        actionsRow.addView(UiStyle.secondaryButton(this, "Weekly") { showBriefing(BriefingKind.WEEKLY) })
-        actionsRow.addView(UiStyle.spacer(this, 6))
-        actionsRow.addView(UiStyle.secondaryButton(this, "Sync now") { syncNow() })
-        actionsRow.addView(UiStyle.spacer(this, 6))
-        actionsRow.addView(UiStyle.secondaryButton(this, "Import roadmap") { startImportRoadmap() })
-        actionsScroll.addView(actionsRow)
-        contentContainer.addView(actionsScroll, UiStyle.matchWidth(10, this))
 
         // Transcript
         contentContainer.addView(UiStyle.heading(this, "Conversation", 14.5f))
@@ -803,7 +762,7 @@ class MainActivity : Activity() {
         val (googleStatus, events, connected) = app.withState { store ->
             val conn = store.device.googleConnected
             val last = if (store.device.lastGoogleSyncAt > 0) "Last synced ${TimeUtil.formatDateTime(store.device.lastGoogleSyncAt)}" else "Not synced yet"
-            val status = if (conn) "Google Calendar connected (read-only). $last" else "Google Calendar not connected. Configure OAuth Client ID/Secret in Settings."
+            val status = if (conn) "Google Calendar connected (read-only). $last" else "Google Calendar is ready to connect through Google Play services."
             val from = TimeUtil.now() - 86400000L
             val evs = store.state.events.filter { !it.deleted && it.endAt >= from }.sortedBy { it.startAt }
             Triple(status, evs, conn)
@@ -1430,6 +1389,7 @@ class MainActivity : Activity() {
             val now = TimeUtil.now()
             val fallback = conversation.parse(offlineText, now)
             if (fallback.intent != CommandIntent.UNKNOWN) {
+                addTranscript("Connection", "$message Using offline commands.", UiStyle.WARN)
                 val response = app.withState { store ->
                     val local = if (fallback.intent == CommandIntent.START_FOCUS || fallback.intent == CommandIntent.TAKE_BREAK)
                         executeFocusIntentLocked(store, fallback, now)

@@ -27,7 +27,7 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
             .put(JSONObject().put("role", "system").put("content", systemPrompt))
             .put(JSONObject().put("role", "user").put("content", userPrompt))
         val payload = JSONObject().put("model", model).put("messages", messages)
-            .put("max_tokens", maxTokens).put("stream", false)
+            .put("stream", false).also { setCompletionBudget(it, maxTokens) }
         val first = request("/chat/completions", payload.toString()).optJSONArray("choices")?.optJSONObject(0)
         val content = first?.optJSONObject("message")?.opt("content")
         val reply = when (content) {
@@ -53,7 +53,7 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
             check(reserve()) { "The daily AI request limit has been reached." }
             check(active()) { "Cancelled." }
             val stream = settings.llmStreaming && !settings.llmNativeTools
-            val payload = JSONObject().put("model", model).put("messages", messages).put("max_tokens", 500).put("stream", stream)
+            val payload = JSONObject().put("model", model).put("messages", messages).put("stream", stream).also { setCompletionBudget(it, 500) }
             if (settings.llmNativeTools) payload.put("tools", DialogueTools.definitions())
             val response = request("/chat/completions", payload.toString(), if (stream) onStreaming else null, active)
                 .optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
@@ -115,7 +115,18 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
             .filter { it.isNotBlank() }.distinct().sorted()
     }
 
+    private val isGroq get() = baseUrl.equals(AiProviders.GROQ_BASE_URL, true)
+
+    private fun setCompletionBudget(payload: JSONObject, maxTokens: Int) {
+        val reasoning = isGroq && model.startsWith("openai/gpt-oss-")
+        payload.put(if (isGroq) "max_completion_tokens" else "max_tokens", if (reasoning) maxOf(256, maxTokens) else maxTokens)
+        if (reasoning) payload.put("reasoning_effort", "low")
+    }
+
     fun testConnection() {
+        check(!isGroq || model in discoverModels()) {
+            "Groq authentication succeeded. Choose a model from Discover models."
+        }
         complete("This is a connection test.", "Reply with OK.", 32)
     }
 
@@ -186,8 +197,15 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
             return root
         } catch (_: SocketTimeoutException) {
             error("The AI request timed out.")
-        } catch (_: IOException) {
-            error("Could not reach the configured AI endpoint or the connection closed.")
+        } catch (failure: IOException) {
+            val detail = when (failure) {
+                is java.net.UnknownHostException -> "DNS could not resolve the provider hostname."
+                is javax.net.ssl.SSLHandshakeException -> "TLS handshake failed. Check certificates and the system clock."
+                is javax.net.ssl.SSLException -> "The secure connection failed."
+                is java.net.ConnectException -> "Connection refused or unreachable."
+                else -> "The connection closed before the reply arrived."
+            }
+            error("${URI(baseUrl).host}: $detail")
         } finally {
             connection.disconnect()
         }
@@ -203,7 +221,10 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
                 quotaUntil[baseUrl] = System.currentTimeMillis() + seconds.coerceIn(30, 86400) * 1000
                 "The AI provider reported a quota, rate limit, or credit limit (HTTP $status)."
             }
-            401, 403 -> "The AI provider denied access. Check your API key and permissions."
+            401 -> "HTTP 401: API key missing or rejected."
+            403 -> "HTTP 403: API key or organization lacks access."
+            404 -> "HTTP 404: Endpoint or model not found. Verify the base URL and discover available models."
+            400, 422 -> "HTTP $status: Provider rejected the request. Check model compatibility and disable native tools if unsupported."
             408, 504 -> "The AI request timed out at the provider."
             else -> "The AI provider returned HTTP $status. Check the base URL and model."
         }
