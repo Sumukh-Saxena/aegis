@@ -967,10 +967,12 @@ namespace Aegis.Windows
             if (device.GoogleConnected) google = "Google Calendar: connected (read-only)" + (device.LastGoogleSyncAt > 0 ? ", last sync " + TimeUtil.FormatDateTime(device.LastGoogleSyncAt) : ", not synced yet");
             else if (String.IsNullOrWhiteSpace(device.GoogleClientId) || String.IsNullOrWhiteSpace(_store.Secrets.GoogleClientSecret)) google = "Google Calendar: not configured. Add a Google OAuth client ID and secret in Settings > Calendar, then press Connect Google.";
             else google = "Google Calendar: ready to connect. Press Connect Google to open the browser consent page.";
+            if (!String.IsNullOrWhiteSpace(device.LastGoogleSyncError))
+                google += Environment.NewLine + device.LastGoogleSyncError;
             _googleStatus.Text = google;
 
             string selectedId = SelectedId(_eventList);
-            long from = now - 7L * 86400000L;
+            long from = now - _store.State.Settings.CalendarPastDays * 86400000L;
             _eventList.BeginUpdate();
             _eventList.Items.Clear();
             foreach (CalendarEvent ev in _store.State.Events.Where(e => !e.Deleted && e.StartAt >= from).OrderBy(e => e.StartAt).ThenBy(e => e.Title))

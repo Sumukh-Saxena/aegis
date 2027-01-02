@@ -205,7 +205,7 @@ namespace Aegis.Windows
             changed += MergeList(local.Tasks, incoming.Tasks, local.SyncConflicts, "task");
             changed += MergeList(local.Projects, incoming.Projects, local.SyncConflicts, "project");
             changed += MergeList(local.Goals, incoming.Goals, local.SyncConflicts, "goal");
-            changed += MergeList(local.Events, incoming.Events, local.SyncConflicts, "event");
+            changed += MergeList(local.Events, incoming.Events, local.SyncConflicts, "event", CalendarEventKey);
             changed += MergeList(local.Memories, incoming.Memories, local.SyncConflicts, "memory");
             changed += MergeList(local.Activities, incoming.Activities, null, "activity");
             changed += MergeList(local.WorkLogs, incoming.WorkLogs, null, "worklog");
@@ -223,20 +223,29 @@ namespace Aegis.Windows
             return changed;
         }
 
-        private static int MergeList<T>(List<T> local, List<T> incoming, List<SyncConflict> conflicts, string entityType) where T : EntityBase
+        private static string CalendarEventKey(CalendarEvent item)
+        {
+            if (item.Source != "google" || String.IsNullOrEmpty(item.ExternalId)) return "id:" + item.Id;
+            string calendar = item.CalendarId ?? "";
+            return "google:" + calendar.Length + ":" + calendar + item.ExternalId;
+        }
+
+        private static int MergeList<T>(List<T> local, List<T> incoming, List<SyncConflict> conflicts, string entityType,
+            Func<T, string> identity = null) where T : EntityBase
         {
             int changed = 0;
             Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int i = 0; i < local.Count; i++)
-                if (!String.IsNullOrEmpty(local[i].Id)) index[local[i].Id] = i;
+                if (!String.IsNullOrEmpty(local[i].Id)) index[identity == null ? local[i].Id : identity(local[i])] = i;
 
             foreach (T item in incoming)
             {
                 if (item == null || String.IsNullOrEmpty(item.Id)) continue;
                 int existingIndex;
-                if (!index.TryGetValue(item.Id, out existingIndex))
+                string key = identity == null ? item.Id : identity(item);
+                if (!index.TryGetValue(key, out existingIndex))
                 {
-                    index[item.Id] = local.Count;
+                    index[key] = local.Count;
                     local.Add(item);
                     changed++;
                 }
@@ -249,14 +258,21 @@ namespace Aegis.Windows
                         conflicts.Add(new SyncConflict
                         {
                             EntityType = entityType,
-                            EntityId = item.Id,
+                            EntityId = existing.Id,
                             Title = "Concurrent delete/edit on " + entityType,
                             Summary = "Newer change (" + (item.Deleted ? "deleted" : "updated") + ") won by timestamp over simultaneous " + (existing.Deleted ? "delete" : "edit") + ".",
                             CreatedAt = TimeUtil.Now(),
                             UpdatedAt = TimeUtil.Now()
                         });
                     }
-                    local[existingIndex] = item;
+                    if (existing.Id == item.Id) local[existingIndex] = item;
+                    else
+                    {
+                        // The same remote calendar event may have been imported on both devices.
+                        T updated = LocalStore.Deserialize<T>(LocalStore.Serialize(item));
+                        updated.Id = existing.Id;
+                        local[existingIndex] = updated;
+                    }
                     changed++;
                 }
             }

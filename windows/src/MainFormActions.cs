@@ -1248,11 +1248,18 @@ namespace Aegis.Windows
                 if (clientId.Length == 0 || clientSecret.Length == 0) return;
             }
             if (MessageBox.Show(this, "Aegis will open your default browser to ask for read-only access to your Google Calendar. The sign-in redirect is received only on 127.0.0.1 on this PC. Continue?", "Connect Google Calendar", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+            int pastDays, futureDays;
+            lock (_stateGate)
+            {
+                pastDays = _store.State.Settings.CalendarPastDays;
+                futureDays = _store.State.Settings.CalendarFutureDays;
+            }
             _googleBusy = true;
             SetStatus("Waiting for Google sign-in in your browser...");
             ThreadPool.QueueUserWorkItem(delegate
             {
                 List<GoogleEvent> fetched = null;
+                GoogleTokenResult connectedTokens = null;
                 long windowStart = 0;
                 long windowEnd = 0;
                 string error = null;
@@ -1271,23 +1278,19 @@ namespace Aegis.Windows
                         if (oauth.State != expectedState) throw new GoogleCalendarException("The sign-in response did not match this request. Please try again.");
                         long now = TimeUtil.Now();
                         GoogleTokenResult token = GoogleCalendarClient.ExchangeCode(clientId, clientSecret, oauth.Code, listener.RedirectUri, now, codeVerifier);
-                        lock (_stateGate)
-                        {
-                            _store.Secrets.GoogleAccessToken = token.AccessToken;
-                            if (!String.IsNullOrEmpty(token.RefreshToken)) _store.Secrets.GoogleRefreshToken = token.RefreshToken;
-                            _store.Secrets.GoogleTokenExpiresAt = token.ExpiresAt;
-                            _store.SaveSecrets();
-                        }
-                        windowStart = now - 7L * DayMs;
-                        windowEnd = now + 30L * DayMs;
+                        if (String.IsNullOrWhiteSpace(token.RefreshToken))
+                            throw new GoogleCalendarException("Google did not grant offline access. Reconnect and approve the Calendar consent request.");
+                        windowStart = now - pastDays * DayMs;
+                        windowEnd = now + futureDays * DayMs;
                         fetched = GoogleCalendarClient.FetchEvents(token.AccessToken, calendarId, windowStart, windowEnd);
+                        connectedTokens = token;
                     }
                 }
                 catch (Exception exception)
                 {
                     error = exception.Message;
                 }
-                try { BeginInvoke(new Action(delegate { OnGoogleFinished(fetched, windowStart, windowEnd, error, "Connected to Google Calendar."); })); }
+                try { BeginInvoke(new Action(delegate { OnGoogleFinished(clientId, calendarId, fetched, windowStart, windowEnd, error, "Connected to Google Calendar.", connectedTokens); })); }
                 catch (Exception) { }
             });
         }
@@ -1324,6 +1327,12 @@ namespace Aegis.Windows
                 Ui.Info(this, "Google is marked connected but no refresh token is stored. Press Disconnect Google and then Connect Google again.");
                 return;
             }
+            int pastDays, futureDays;
+            lock (_stateGate)
+            {
+                pastDays = _store.State.Settings.CalendarPastDays;
+                futureDays = _store.State.Settings.CalendarFutureDays;
+            }
             _googleBusy = true;
             SetStatus("Syncing Google Calendar...");
             ThreadPool.QueueUserWorkItem(delegate
@@ -1348,26 +1357,32 @@ namespace Aegis.Windows
                             _store.SaveSecrets();
                         }
                     }
-                    windowStart = now - 7L * DayMs;
-                    windowEnd = now + 30L * DayMs;
+                    windowStart = now - pastDays * DayMs;
+                    windowEnd = now + futureDays * DayMs;
                     fetched = GoogleCalendarClient.FetchEvents(token, calendarId, windowStart, windowEnd);
                 }
                 catch (Exception exception)
                 {
                     error = exception.Message;
                 }
-                try { BeginInvoke(new Action(delegate { OnGoogleFinished(fetched, windowStart, windowEnd, error, "Google Calendar synced."); })); }
+                try { BeginInvoke(new Action(delegate { OnGoogleFinished(clientId, calendarId, fetched, windowStart, windowEnd, error, "Google Calendar synced."); })); }
                 catch (Exception) { }
             });
         }
 
-        private void OnGoogleFinished(List<GoogleEvent> fetched, long windowStart, long windowEnd, string error, string successPrefix)
+        private void OnGoogleFinished(string clientId, string calendarId, List<GoogleEvent> fetched, long windowStart, long windowEnd,
+            string error, string successPrefix, GoogleTokenResult connectedTokens = null)
         {
             if (IsDisposed) return;
             _googleBusy = false;
             if (error != null || fetched == null)
             {
                 string failure = "Google Calendar: " + (error ?? "no data returned");
+                lock (_stateGate)
+                {
+                    _store.Device.LastGoogleSyncError = failure;
+                    _store.SaveDevice();
+                }
                 SetStatus(failure);
                 AppendTranscript("Aegis", failure, Color.Firebrick);
                 RefreshAll();
@@ -1379,7 +1394,20 @@ namespace Aegis.Windows
             {
                 long now = TimeUtil.Now();
                 List<CalendarEvent> previousEvents = SnapshotCalendarEventsLocked(_store.State);
-                changed = GoogleCalendarSync.Apply(_store.State, fetched, _store.Device.GoogleCalendarId, now, windowStart, windowEnd);
+                if (!String.Equals(clientId, _store.Device.GoogleClientId, StringComparison.Ordinal)
+                    || !String.Equals(calendarId, _store.Device.GoogleCalendarId, StringComparison.Ordinal))
+                {
+                    SetStatus("Calendar settings changed during synchronization. Sync again.");
+                    return;
+                }
+                if (connectedTokens != null)
+                {
+                    _store.Secrets.GoogleAccessToken = connectedTokens.AccessToken;
+                    _store.Secrets.GoogleRefreshToken = connectedTokens.RefreshToken;
+                    _store.Secrets.GoogleTokenExpiresAt = connectedTokens.ExpiresAt;
+                    _store.SaveSecrets();
+                }
+                changed = GoogleCalendarSync.Apply(_store.State, fetched, calendarId, now, windowStart, windowEnd);
                 _store.Device.GoogleConnected = true;
                 _store.Device.LastGoogleSyncAt = now;
                 _store.Device.LastGoogleSyncError = "";
@@ -1388,7 +1416,7 @@ namespace Aegis.Windows
                 postSyncSignals = SecretaryEngine.Scan(_store.State, now, previousEvents);
                 _lastCalendarSnapshot = SnapshotCalendarEventsLocked(_store.State);
             }
-            string message = successPrefix + " " + fetched.Count + " event(s) in the window (past 7 days + next 30 days), " + changed + " change(s) applied."
+            string message = successPrefix + " " + fetched.Count + " event(s) in the configured window, " + changed + " change(s) applied."
                 + (postSyncSignals.Count > 0 ? " " + postSyncSignals.Count + " secretary signal(s) detected." : "");
             SetStatus(message);
             AppendTranscript("Aegis", message, Color.DarkSlateBlue);

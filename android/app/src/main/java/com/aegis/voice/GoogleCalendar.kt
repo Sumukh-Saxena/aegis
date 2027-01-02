@@ -350,6 +350,8 @@ object GoogleCalendarClient {
             pageToken = if (root.has("nextPageToken") && !root.isNull("nextPageToken")) root.str("nextPageToken") else ""
             pages++
         } while (pageToken.isNotEmpty() && pages < 40)
+        if (pageToken.isNotEmpty())
+            throw GoogleCalendarException("Google Calendar returned an incomplete event list. Reduce the sync window and retry.")
         return events
     }
 

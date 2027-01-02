@@ -131,3 +131,21 @@ Last updated: 2026-12-31 (session 4 — Reliability, Intelligence & Autonomy Upg
 - Native Windows SAPI playback reported completion. Live Groq authenticated, discovered the configured models, answered an app conversation and transcribed synthesized speech. Orpheus continued to return the model terms acceptance requirement. The local Ollama service reported the selected chat model and correctly rejected a deliberately missing model.
 - Inspected Windows at 1120×760 and 560×440, and Android at 1080×2400 and 720×1600 with 120% font scaling. All 544 Windows checks and 43 Android tests passed. Rebuilt the canonical executable and APK.
 - A combined Windows smoke test transcribed a synthesized question with live Whisper, routed it through the app to live Groq reasoning, and completed automatic reply playback through native fallback after Orpheus declined access. The fallback runs on the audio caller context so its completion clears the Speaking state.
+
+## Calendar and cross-device configuration verification
+
+- Confirmed that the existing architecture needs Google Calendar API and two OAuth clients in the same project. Firebase runtime services and billing are unnecessary. Extracted the signing fingerprints from the built APK and documented exact project, OAuth, consent, and automatic sync steps in the setup guide.
+- Google Cloud configuration could not be changed from this session. The signed-in Firefox console was unavailable to browser automation, and this machine had no configured Google Cloud CLI authorization or Aegis Calendar OAuth client.
+- Patched Windows Calendar to fetch and apply the configured event window, preserve the fetched calendar identity, and retain sync errors. Both clients now reject an incomplete paginated result before the importer can mistake omitted events for deleted events.
+- Independently imported Google events with the same calendar and external ID now merge as one event on LAN sync. The newest timestamp still wins and each existing local event keeps its ID. Android keeps the background receiver open until both LAN and Calendar operations finish.
+- Passed an encrypted loopback exchange between the Android client and a Windows server using disposable profiles. Both seed tasks reached the Windows store, and the newer independently imported Calendar event replaced its older state as a single logical event.
+- Windows passed 547 core checks and Android passed 44 unit tests. The final APK installed and ran on the emulator, where Android registered the Aegis activity wakeup alarm. This does not verify physical-device reminder delivery or authenticated background Calendar sync.
+- Live Groq reasoning and Whisper on synthesized speech passed. Orpheus still requires account-level model terms acceptance. The existing qwen3:4b selection was discovered, but timed out in both an OpenAI-compatible probe and a short native request, even with thinking disabled and a 2K context. No model download or provider setting change was made.
+- The rebuilt Windows app passed an isolated focus start, pause, resume and finish workflow and received a live Groq reply. Engine suites covered rescheduling, capacity, overcommitment and distraction analysis.
+
+## OAuth and voice follow-up
+
+- Reviewed the pending Calendar and LAN changes. Windows now validates the initial Calendar fetch and requires a new offline refresh token before replacing saved credentials. This prevents a failed reconnect from pairing a newly authorized account with the previous account's refresh token.
+- Windows passed a real loopback OAuth callback with a synthetic code, a read-only PKCE request check, and a Calendar event refresh in an isolated profile. Live OAuth still requires access to the Google project and account consent. The supported browser timed out on Google Auth Platform and the Windows profile had no configured Calendar client.
+- Retested Groq with the saved key. Live reasoning and Whisper passed; Orpheus returned HTTP 400 for unaccepted model terms. No terms, credentials, or billing settings were changed.
+- Isolated Ollama 0.40.26 logs showed a 109-second GPU bootstrap before selecting CUDA on the RTX 3050. A cold request expired in the scheduler before generation. The setup guide documents the startup delay, and the selected local model and provider settings were preserved.

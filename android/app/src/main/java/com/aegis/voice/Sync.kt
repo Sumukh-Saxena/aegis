@@ -136,7 +136,9 @@ object StateMerger {
         changed += mergeList(local.tasks, incoming.tasks, local.syncConflicts, "task")
         changed += mergeList(local.projects, incoming.projects, local.syncConflicts, "project")
         changed += mergeList(local.goals, incoming.goals, local.syncConflicts, "goal")
-        changed += mergeList(local.events, incoming.events, local.syncConflicts, "event")
+        changed += mergeList(local.events, incoming.events, local.syncConflicts, "event", ::calendarEventKey) { item, id ->
+            StateJson.eventFromJson(StateJson.eventToJson(item)).apply { this.id = id }
+        }
         changed += mergeList(local.memories, incoming.memories, local.syncConflicts, "memory")
         changed += mergeList(local.activities, incoming.activities, null, "activity")
         changed += mergeList(local.workLogs, incoming.workLogs, null, "worklog")
@@ -153,17 +155,26 @@ object StateMerger {
         return changed
     }
 
-    private fun <T : EntityBase> mergeList(local: MutableList<T>, incoming: List<T>, conflicts: MutableList<SyncConflict>?, entityType: String): Int {
+    private fun calendarEventKey(item: CalendarEvent): String {
+        if (item.source != "google" || item.externalId.isEmpty()) return "id:" + item.id
+        return "google:${item.calendarId.length}:${item.calendarId}${item.externalId}"
+    }
+
+    private fun <T : EntityBase> mergeList(
+        local: MutableList<T>, incoming: List<T>, conflicts: MutableList<SyncConflict>?, entityType: String,
+        identity: (T) -> String = { it.id }, withLocalId: ((T, String) -> T)? = null,
+    ): Int {
         var changed = 0
         val index = HashMap<String, Int>()
         for (i in local.indices) {
-            if (local[i].id.isNotEmpty()) index[local[i].id] = i
+            if (local[i].id.isNotEmpty()) index[identity(local[i])] = i
         }
         for (item in incoming) {
             if (item.id.isEmpty()) continue
-            val existingIndex = index[item.id]
+            val key = identity(item)
+            val existingIndex = index[key]
             if (existingIndex == null) {
-                index[item.id] = local.size
+                index[key] = local.size
                 local.add(item)
                 changed++
             } else if (item.updatedAt > local[existingIndex].updatedAt) {
@@ -171,14 +182,14 @@ object StateMerger {
                 if (conflicts != null && existing.deleted != item.deleted && Math.abs(item.updatedAt - existing.updatedAt) <= 600000L) {
                     conflicts.add(SyncConflict().apply {
                         this.entityType = entityType
-                        this.entityId = item.id
+                        this.entityId = existing.id
                         this.title = "Concurrent delete/edit on $entityType"
                         this.summary = "Newer change (${if (item.deleted) "deleted" else "updated"}) won over simultaneous ${if (existing.deleted) "delete" else "edit"}."
                         this.createdAt = TimeUtil.now()
                         this.updatedAt = TimeUtil.now()
                     })
                 }
-                local[existingIndex] = item
+                local[existingIndex] = if (item.id != existing.id && withLocalId != null) withLocalId(item, existing.id) else item
                 changed++
             }
         }

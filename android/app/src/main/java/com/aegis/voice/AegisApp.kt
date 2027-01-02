@@ -166,10 +166,12 @@ class AegisApp : Application() {
         try { onSyncStatusChanged?.invoke(message) } catch (exception: Exception) { }
     }
 
-    fun runAutoSyncIfDue() {
-        if (syncBusy) return
+    fun runAutoSyncIfDue(onComplete: () -> Unit) {
         val now = TimeUtil.now()
-        if (now < nextAutoSyncAt) return
+        if (syncBusy || now < nextAutoSyncAt) {
+            onComplete()
+            return
+        }
         val cfg = withState { store ->
             arrayOf<Any>(
                 store.device.autoSyncEnabled,
@@ -182,7 +184,10 @@ class AegisApp : Application() {
         val url = cfg[1] as String
         val pass = cfg[2] as String
         val intervalMin = cfg[3] as Int
-        if (!enabled || url.isEmpty() || pass.isEmpty()) return
+        if (!enabled || url.isEmpty() || pass.isEmpty()) {
+            onComplete()
+            return
+        }
         nextAutoSyncAt = now + Math.max(60, intervalMin * 60) * 1000L
         syncBusy = true
         val snapshot = snapshotState()
@@ -210,6 +215,7 @@ class AegisApp : Application() {
                 reportSyncStatus("Auto-sync deferred: $msg")
             } finally {
                 syncBusy = false
+                onComplete()
             }
         }.start()
     }

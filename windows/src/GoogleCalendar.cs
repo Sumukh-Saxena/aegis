@@ -465,6 +465,8 @@ namespace Aegis.Windows
                 pageToken = GetString(root, "nextPageToken");
                 pages++;
             } while (!String.IsNullOrEmpty(pageToken) && pages < 40);
+            if (!String.IsNullOrEmpty(pageToken))
+                throw new GoogleCalendarException("Google Calendar returned an incomplete event list. Reduce the sync window and retry.");
             return events;
         }
 

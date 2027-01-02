@@ -506,10 +506,10 @@ class BackgroundSyncReceiver : BroadcastReceiver() {
         val pending = goAsync()
         val app = AegisApp.get(context)
         BackgroundSyncScheduler.schedule(context)
-        app.runAutoSyncIfDue()
-        app.runAutoGoogleSyncIfDue {
-            pending.finish()
-        }
+        val remaining = java.util.concurrent.atomic.AtomicInteger(2)
+        val finished = { if (remaining.decrementAndGet() == 0) pending.finish() }
+        app.runAutoSyncIfDue(finished)
+        app.runAutoGoogleSyncIfDue(finished)
     }
 }
 

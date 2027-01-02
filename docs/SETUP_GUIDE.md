@@ -62,32 +62,37 @@ ColorOS aggressively kills background apps and delays alarms unless explicitly p
 - **Silent/Vibrate & Quiet Hours:** Spoken reminders and briefings are automatically suppressed when the phone is in silent/vibrate mode or during quiet hours.
 - **Wake-word:** Disabled by design; Aegis never records audio in the background.
 
-## 4. Google Calendar Integration (Read-Only OAuth)
+## 4. Google Calendar (read-only)
 
-Aegis requests only `https://www.googleapis.com/auth/calendar.readonly` — it never modifies or deletes Google Calendar events.
+Use the **existing Aegis Firebase/Google Cloud project**. Calendar uses the Google Calendar API and Google OAuth. LAN sync connects the devices directly. These paths require no Firebase app SDK, database, hosting, service account, or billing account.
 
-### Windows (Desktop OAuth + PKCE)
-1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or pick) a project.
-2. Enable the **Google Calendar API**.
-3. Configure the **OAuth consent screen** (External → Testing; add your own Gmail address as a test user).
-4. Create Credentials → **OAuth client ID** → Application type: **Desktop app**.
-5. Copy the **Client ID** and **Client Secret**.
-6. In Aegis (**Settings → Calendar**), paste the Client ID, Client Secret, and Calendar ID (`primary` by default). Secrets are stored encrypted locally with Windows DPAPI.
-7. On the **Calendar** tab, click **Connect Google**. Your browser opens for consent using **OAuth 2.0 + PKCE (S256)**, redirects back to `http://127.0.0.1:<port>/` with CSRF state verification, and imports events from your configured window (default: past 7 days to next 30 days).
+### Google Cloud project setup
 
-### Android (Official Google Identity Services `AuthorizationClient`)
-Custom URI schemes (`com.aegis.voice:/oauth2redirect`) and loopback redirects are **not supported** by Google for Android OAuth clients. Aegis uses Google's official `AuthorizationClient` API (`com.google.android.gms:play-services-auth:22.0.0`):
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and select the existing Aegis project in the project picker. In the [Google Calendar API library](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com), click **Enable** if necessary.
+2. Open [Google Auth Platform](https://console.cloud.google.com/auth/overview). In **Branding**, set the app name to **Aegis** and use your own email for user support and developer contact.
+3. In **Audience**, select **External** and leave the app in **Testing** for a personal Google account. Under **Test users**, add the Google account you will authorize on the laptop and phone. For a Workspace-only project, use **Internal** if the account is in that organization and its policy allows Calendar access.
+4. In **Data Access**, add `https://www.googleapis.com/auth/calendar.readonly`. Aegis imports events and never modifies events in Google Calendar. [Google consent and scopes guide](https://developers.google.com/workspace/guides/configure-oauth-consent)
+5. In [Clients](https://console.cloud.google.com/auth/clients), create or reuse the two client types below. [Google OAuth client guide](https://developers.google.com/workspace/guides/create-credentials)
 
-1. In the same Google Cloud project, create Credentials → **OAuth client ID** → Application type: **Android**.
-2. Enter the package name: `com.aegis.voice`.
-3. Add your APK's **SHA-1 signing certificate fingerprint** (for debug builds, run `keytool -list -v -keystore %USERPROFILE%\.android\debug.keystore -alias androiddebugkey -storepass android -keypass android`).
-4. No Client Secret or custom redirect URI is needed on Android.
-5. In Aegis on Android → **Calendar** tab → tap **Connect Google**. Google Play services handles consent securely and returns an access token for `calendar.readonly`.
-6. Background auto-sync runs independently via `BackgroundSyncReceiver` (even when activity tracking and proactive reminders are disabled). If authorization expires or is revoked, Aegis surfaces a reconnect notification and records the error in `LastGoogleSyncError`.
+### Windows client and consent
 
-### Important — Google Testing-Mode 7-Day Expiration
-- While your Google Cloud OAuth consent screen is in **Testing** publishing status, refresh tokens / grants expire automatically after **7 days**. For long-term unattended use on your personal account, either move the consent screen to **In production** (Google allows unverified personal use with an explicit warning click-through) or reconnect weekly when Aegis surfaces the reconnect prompt.
-- Manual events in Aegis are never overwritten or deleted by Google sync. All-day and transparent ("free") Google events are marked non-busy so they do not eat into scheduling capacity.
+1. Select **Desktop app** and name it **Aegis Windows**. Use this client type for the app's loopback PKCE redirect.
+2. Copy the Desktop client ID and secret directly into Aegis **Settings → Calendar**. Keep the Calendar ID as `primary` for your main calendar. Aegis stores the secret and tokens locally with DPAPI. Keep downloaded OAuth JSON out of the repository.
+3. Open **Workspace → Calendar → Connect Google**, select the test account in the browser, and grant read-only access. The callback returns to Aegis on `127.0.0.1`. Verify the event list and last successful sync time.
+4. To enable unattended refresh, turn on **Automatically sync Google Calendar periodically** in Settings. Keep Aegis running in the tray. Windows can refresh while the machine and app are running.
+
+### Android client and consent
+
+1. In the same project, create an **Android** client named **Aegis Android Debug** with package name `com.aegis.voice` and this debug APK's SHA-1 fingerprint:
+
+   - SHA-1: `85:29:3D:E1:2F:B4:52:AA:2E:6E:85:E7:3B:6B:5D:FC:44:7D:8B:B9`
+   - SHA-256: `93:C3:09:CE:83:E9:FE:8E:BE:46:72:31:39:C6:86:2B:F2:E7:BB:48:3B:B2:8D:AB:78:03:B8:5E:AC:65:D5:75`
+
+   The SHA-1 is the Google Auth Platform Android client input. The SHA-256 identifies the same signing certificate if another Google project screen requests it. Do not register a certificate from a different build. To confirm a replacement APK, run `apksigner verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk` using Android SDK Build Tools.
+2. Install the matching APK, ensure Google Play services and the test account are present, then open **Calendar → Connect Google** and approve the request. Android obtains tokens through Google Play services AuthorizationClient. No Desktop secret, redirect URI, or `google-services.json` belongs in the APK.
+3. Enable **Auto-sync Google Calendar in background** in Android Settings. Verify the last successful sync after leaving Aegis, allowing for Android alarm batching. Keep notifications allowed if you want reminders and reconnect alerts. For ColorOS background settings, see the checklist above.
+
+For an external app in Testing, Google generally expires offline grants after seven days when Calendar scope is used. Reconnect when Aegis asks. The app's cancellation and retry behavior can be checked by moving an event in Google Calendar, refreshing both devices, and confirming the old slot is freed, the updated slot blocks capacity, and LAN sync shows the event once. [Google token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 ## 5. Cross-Device LAN Sync & Encrypted Backups
 
@@ -97,7 +102,7 @@ Both Windows and Android can run an encrypted peer-to-peer LAN sync server (no c
 2. Pick a strong shared **Sync passphrase** and enter the **exact same passphrase** in Settings on both devices.
 3. On one device (usually Windows): enable **LAN sync server** (default port `8765`). If Windows Firewall prompts, allow Aegis on **Private networks**.
 4. Note that device's LAN IP (shown in Android Settings or via `ipconfig` on Windows), e.g., `http://192.168.1.10:8765`.
-5. On the other device: enter that URL in **Peer URL** and tap **Sync now**.
+5. On the other device, enter that URL in **Peer URL** and tap **Sync now**. Enable automatic LAN sync on the device that should initiate periodically. Aegis syncs Aegis data over your private network, and each device authorizes Google Calendar separately if you want direct refresh on both.
 6. **Note on speed:** Key derivation uses PBKDF2-HMAC-SHA1 with 120,000 iterations for security, so each sync round-trip takes ~5–15 seconds depending on hardware. Sync always runs in the background without freezing the UI.
 7. **Encrypted backups:** Export/Import `.aegisbackup` files from Settings (or Backup/Restore on Windows). Backups contain all shared state and device preferences (excluding API keys, OAuth tokens, and sync passphrase), protected with your chosen passphrase and HMAC-SHA256 tamper verification. Backups exported on Windows restore cleanly on Android and vice versa.
 
@@ -141,6 +146,8 @@ Interventions escalate from a notification to a direct warning and then speech i
 - **HTTP 401** means the key is missing or rejected. **HTTP 403** indicates an access or permission problem. **HTTP 404** indicates a missing endpoint or model. DNS, TLS, certificate and connection errors are reported separately from HTTP responses.
 - Test Whisper in **Transcription** on Windows or **Speech transcription** in Android Settings. Test Orpheus separately with **Test cloud voice**. If Groq reports that Orpheus terms are required, open [Groq Console models](https://console.groq.com/docs/models) and review the model’s terms before retrying. Native synthesis is available without cloud voice.
 - Use **Check installed Ollama models** to find compatible chat models on the device. Aegis checks that the selected model is installed before falling back. If the local server is stopped or the model is absent, Aegis skips it and continues with offline commands when they can handle the request.
+
+If Ollama discovers `qwen3:4b` but generation times out, start Ollama before relying on fallback and run a short prompt in the Ollama app. Model listing can succeed while GPU discovery and model loading are still in progress. In a diagnostic run on this RTX 3050, GPU discovery took about 109 seconds and Ollama selected CUDA, well beyond Aegis's 15-second request deadline. If a warm request still stalls, check the Ollama runner logs and keep the offline engine available. Reinstalling the model is unnecessary when the same model is already installed and the runner is still probing hardware.
 
 ### Choose conversational reasoning
 

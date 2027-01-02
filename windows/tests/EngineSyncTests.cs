@@ -501,6 +501,23 @@ namespace Aegis.Windows.Tests
 
         private static void RunSyncTests(long now)
         {
+            AegisState calendarLocal = NewState();
+            AegisState calendarPeer = NewState();
+            CalendarEvent originalEvent = new CalendarEvent {
+                Source = "google", CalendarId = "primary", ExternalId = "fixture", Title = "Earlier meeting",
+                StartAt = now + 3600000L, EndAt = now + 7200000L, UpdatedAt = now
+            };
+            CalendarEvent peerEvent = new CalendarEvent {
+                Source = "google", CalendarId = "primary", ExternalId = "fixture", Title = "Updated meeting",
+                StartAt = now + 7200000L, EndAt = now + 10800000L, UpdatedAt = now + 1000L
+            };
+            calendarLocal.Events.Add(originalEvent);
+            calendarPeer.Events.Add(peerEvent);
+            StateMerger.Merge(calendarLocal, calendarPeer);
+            AssertEqual(1, calendarLocal.Events.Count, "sync: independently imported calendar event is not duplicated");
+            AssertEqual(originalEvent.Id, calendarLocal.Events[0].Id, "sync: preserve the local event ID");
+            AssertEqual("Updated meeting", calendarLocal.Events[0].Title, "sync: newest calendar event wins");
+
             string passphrase = "correct horse battery staple";
             string plain = "Aegis sync \u2713 \u2014 line\n2 \"quoted\"";
             string envelope = SyncCodec.Encrypt(plain, passphrase);

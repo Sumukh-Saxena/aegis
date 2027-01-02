@@ -15,6 +15,26 @@ import java.time.LocalDate
 
 /** Tests for Google Calendar parsing, OAuth URL building, loopback redirect receiver and idempotent event merge. */
 class GoogleCalendarTest {
+    @Test
+    fun independentCalendarImportsMergeOnce() {
+        val local = AegisState()
+        val peer = AegisState()
+        val localEvent = CalendarEvent().apply {
+            source = "google"; calendarId = "primary"; externalId = "fixture"
+            title = "Earlier meeting"; startAt = 1000; endAt = 2000; updatedAt = 100
+        }
+        val peerEvent = CalendarEvent().apply {
+            source = "google"; calendarId = "primary"; externalId = "fixture"
+            title = "Updated meeting"; startAt = 2000; endAt = 3000; updatedAt = 200
+        }
+        local.events.add(localEvent)
+        peer.events.add(peerEvent)
+        StateMerger.merge(local, peer)
+        assertEqual(localEvent.id, local.events.single().id, "local event ID survives")
+        assertEqual("Updated meeting", local.events.single().title, "newest event wins")
+        assertTrue(peerEvent.id != local.events.single().id, "peer event ID remains unchanged")
+    }
+
 
     @Test
     fun parseRfc3339AndEventFields() {
