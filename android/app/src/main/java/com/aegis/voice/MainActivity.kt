@@ -1180,11 +1180,7 @@ class MainActivity : Activity() {
         val parsed = if (key == "explain why" && (!useLlm || voiceIntent == CommandIntent.FOCUS.name)) ParsedCommand().apply { intent = CommandIntent.FOCUS }
             else conversation.parse(text, now)
         voiceIntent = parsed.intent.name
-        if (parsed.intent == CommandIntent.COUNCIL && parsed.query.isNotBlank() && (!fromVoice || useLlm)) {
-            runCouncil(parsed.query, fromVoice)
-            return
-        }
-        if (useLlm && !localFastPath(parsed, key) && !privateLocalRead(parsed, device)) {
+        if (useLlm) {
             voiceIntent = "Conversational AI"
             askAi(AiAssistance.question(text), speakReply = fromVoice, offlineText = text)
             return
@@ -1232,7 +1228,7 @@ class MainActivity : Activity() {
         return CommandProcessor.success(message)
     }
 
-    private fun resolveOutcome(outcome: CommandOutcome, source: String, fromVoice: Boolean) {
+    private fun resolveOutcome(outcome: CommandOutcome, source: String, fromVoice: Boolean, onResolved: (Boolean) -> Unit = {}) {
         val turn = conversationTurn
         if (outcome.needsChoice && outcome.pending != null) {
             if (fromVoice) speakConversation(outcome.message)
@@ -1247,9 +1243,9 @@ class MainActivity : Activity() {
                         if (res.success && !res.needsChoice && !res.needsConfirmation) store.saveState()
                         res
                     }
-                    resolveOutcome(next, source, fromVoice)
+                    resolveOutcome(next, source, fromVoice, onResolved)
                 }
-                .setNegativeButton("Cancel") { _, _ -> addTranscript("Aegis", "Cancelled.", UiStyle.MUTED); renderCurrentTab() }
+                .setNegativeButton("Cancel") { _, _ -> onResolved(false); addTranscript("Aegis", "Cancelled.", UiStyle.MUTED); renderCurrentTab() }
                 .show()
             return
         }
@@ -1260,6 +1256,7 @@ class MainActivity : Activity() {
                 .setMessage(outcome.message)
                 .setNegativeButton("Cancel") { _, _ ->
                     app.withState { store -> CommandProcessor.confirm(store.state, outcome.pending!!, false, TimeUtil.now(), source) }
+                    onResolved(false)
                     presentOutcome(CommandProcessor.failure("No change made."), fromVoice)
                 }
                 .setPositiveButton("Confirm") { _, _ ->
@@ -1273,11 +1270,13 @@ class MainActivity : Activity() {
                         store.saveState()
                         res
                     }
+                    onResolved(finalOutcome.success)
                     presentOutcome(finalOutcome, fromVoice)
                 }
                 .show()
             return
         }
+        onResolved(outcome.success)
         presentOutcome(outcome, fromVoice)
     }
 
@@ -1311,24 +1310,9 @@ class MainActivity : Activity() {
         renderCurrentTab()
     }
 
-    private fun privateLocalRead(parsed: ParsedCommand, device: DeviceSettings): Boolean =
-        parsed.intent == CommandIntent.CONVERSATION && when (parsed.range) {
-            "schedule-range", "agenda", "free" -> device.llmMinimalContext || !device.llmShareCalendar
-            "workload" -> device.llmMinimalContext || !device.llmShareTasks
-            "neglect", "productivity" -> device.llmMinimalContext || !device.llmShareBehavior
-            else -> false
-        }
-
     private fun readOnlyVoice(parsed: ParsedCommand): Boolean = parsed.intent in setOf(CommandIntent.BRIEFING,
         CommandIntent.LIST_TASKS, CommandIntent.AGENDA, CommandIntent.FOCUS, CommandIntent.RECALL,
         CommandIntent.HELP, CommandIntent.PAUSE, CommandIntent.CONVERSATION)
-
-    private fun localFastPath(parsed: ParsedCommand, text: String): Boolean =
-        parsed.intent in setOf(CommandIntent.HELP, CommandIntent.PAUSE, CommandIntent.COUNCIL, CommandIntent.RECALL,
-            CommandIntent.LIST_TASKS, CommandIntent.AGENDA, CommandIntent.FOCUS, CommandIntent.START_FOCUS,
-            CommandIntent.TAKE_BREAK) ||
-            parsed.intent == CommandIntent.CONVERSATION && parsed.range in setOf("greeting", "clarify", "move") ||
-            text.startsWith("add task ")
 
     private fun speakReply(text: String, fromVoice: Boolean) {
         if (text.isBlank() || voiceStarting || recognizer != null || remoteSpeech != null) return
@@ -1397,6 +1381,8 @@ class MainActivity : Activity() {
                         speakReply(lastSpokenReply, speakReply)
                         renderCurrentTab()
                     } else {
+                        addTranscript("Aegis (AI)", reply.text, UiStyle.SUCCESS)
+                        if (!speakReply) speakConversation(conversationSpeech(reply.text))
                         voiceIntent = proposal.intent.name
                         val outcome = app.withState { store ->
                             val out = if (proposal.intent == CommandIntent.START_FOCUS || proposal.intent == CommandIntent.TAKE_BREAK)
@@ -1405,8 +1391,12 @@ class MainActivity : Activity() {
                             if (out.success && !out.needsChoice && !out.needsConfirmation) store.saveState()
                             out
                         }
-                        rememberDialogue(settings, question, "Aegis processed a proposed action locally.")
-                        resolveOutcome(outcome, "ai", speakReply)
+                        resolveOutcome(outcome, "ai", speakReply) { applied ->
+                            if (turn == conversationTurn) {
+                                val status = if (applied) "Local confirmation applied the proposed action." else "The proposed action was not applied."
+                                rememberDialogue(settings, question, reply.text + "\n" + status)
+                            }
+                        }
                     }
                 }.onFailure { err ->
                     val message = (err as? IllegalStateException)?.message ?: "The AI endpoint returned an unexpected response."
@@ -1428,7 +1418,7 @@ class MainActivity : Activity() {
         offlineTurn = true
         if (offlineText != null) {
             val now = TimeUtil.now()
-            val fallback = conversation.parse(offlineText, now)
+            val fallback = conversation.parse(offlineText, now).apply { reviewProposal = true }
             if (fallback.intent != CommandIntent.UNKNOWN) {
                 addTranscript("Offline", message, UiStyle.WARN)
                 setStatus("Offline · using local scheduling")
@@ -1552,8 +1542,7 @@ class MainActivity : Activity() {
                     result.onSuccess {
                         voiceTranscript = it
                         val parsed = conversation.parse(it, TimeUtil.now())
-                        if (parsed.intent == CommandIntent.UNKNOWN || readOnlyVoice(parsed) || (settings.llmEnabled && settings.llmShareVoiceTranscript &&
-                                !localFastPath(parsed, it.lowercase(java.util.Locale.ROOT)))) runCommand(it, fromVoice = true)
+                        if (parsed.intent == CommandIntent.UNKNOWN || readOnlyVoice(parsed) || (settings.llmEnabled && settings.llmShareVoiceTranscript)) runCommand(it, fromVoice = true)
                         else showVoiceConfirmDialog(listOf(it), null, "Remote transcription")
                     }.onFailure {
                         voiceError = it.message ?: "Remote transcription failed."
@@ -1637,8 +1626,7 @@ class MainActivity : Activity() {
                     voiceTranscript = best
                     val parsed = conversation.parse(best, TimeUtil.now())
                     val isReadOnly = readOnlyVoice(parsed)
-                    val useAi = settings.llmEnabled && settings.llmShareVoiceTranscript &&
-                        !localFastPath(parsed, best.lowercase(java.util.Locale.ROOT))
+                    val useAi = settings.llmEnabled && settings.llmShareVoiceTranscript
                     if (!isReadOnly && !useAi && parsed.intent != CommandIntent.UNKNOWN) {
                         showVoiceConfirmDialog(candidates, scores, confLabel)
                     } else {

@@ -248,6 +248,49 @@ class ConversationTest {
     }
 
     @Test
+    fun rejectedNativeToolsRetryUsingJsonAndReturnReadsBeforeConfirmation() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val count = AtomicInteger()
+        var returnedResults = ""
+        server.createContext("/chat/completions") { exchange ->
+            val request = JSONObject(exchange.requestBody.bufferedReader().use { it.readText() })
+            val round = count.incrementAndGet()
+            if (round == 3) returnedResults = request.getJSONArray("messages").toString()
+            val content = when (round) {
+                2 -> """{"tool_calls":[{"name":"reminders","arguments":{}},{"name":"create_task","arguments":{"title":"Collect review notes"}}]}"""
+                else -> "The deadline reminder is pending. Collecting review notes awaits your confirmation."
+            }
+            val response = JSONObject().put("choices", JSONArray().put(JSONObject().put("message",
+                JSONObject().put("content", content)))).toString().toByteArray()
+            exchange.sendResponseHeaders(if (request.has("tools")) 422 else 200, response.size.toLong())
+            exchange.responseBody.use { it.write(response) }
+        }
+        server.start()
+        try {
+            val state = newState().apply {
+                tasks.add(TaskItem().apply { title = "Review packet"; dueAt = TimeUtil.now() + 3600000 })
+            }
+            val settings = DeviceSettings().apply {
+                llmNativeTools = true
+                llmMinimalContext = false
+                llmShareTasks = true
+            }
+            val client = LlmClient("http://127.0.0.1:${server.address.port}", "mock", "")
+            val result = client.converse(state, settings, "What will ping me next? Add a note-collection task.",
+                emptyList(), { true }, { true }, {})
+            assertEquals(3, count.get())
+            assertTrue(returnedResults.contains("Review packet"))
+            assertTrue(returnedResults.contains("Nothing has been applied"))
+            assertTrue(result.text.contains("confirmation"))
+            assertEquals("Collect review notes", result.proposal?.title)
+            assertTrue(result.proposal?.reviewProposal == true)
+            assertEquals(1, state.tasks.size)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun aiChangesNeedConfirmationAndUseExistingEngines() {
         val now = testNow()
         val state = newState()

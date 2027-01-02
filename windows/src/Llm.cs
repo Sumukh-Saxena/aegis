@@ -53,76 +53,106 @@ namespace Aegis.Windows
             IEnumerable<DialogueMessage> history, Func<bool> reserve, CancellationToken token, Action onStreaming)
         {
             var serializer = new JavaScriptSerializer();
+            bool nativeTools = settings.LlmNativeTools;
+            long now = TimeUtil.Now();
             var messages = new List<object>
             {
-                new { role = "system", content = DialogueTools.Prompt(settings, TimeUtil.Now()) + "\nLocal time: " + TimeUtil.FormatDateTime(TimeUtil.Now()) }
+                new { role = "system", content = DialogueTools.Prompt(settings, now, nativeTools) + "\nLocal time: " + TimeUtil.FormatDateTime(now) }
             };
             if (!settings.LlmMinimalContext && settings.LlmShareHistory)
                 messages.AddRange(history.Select(turn => (object)new { role = turn.Role, content = turn.Text }));
             messages.Add(new { role = "user", content = question });
             var executed = new List<string>();
-            for (int round = 0; round < 3; round++)
+            ParsedCommand proposal = null;
+            for (int round = 0; round < 5; round++)
             {
                 token.ThrowIfCancellationRequested();
                 if (!reserve()) throw new InvalidOperationException("The daily AI request limit has been reached.");
                 token.ThrowIfCancellationRequested();
-                bool stream = settings.LlmStreaming && !settings.LlmNativeTools;
+                bool stream = settings.LlmStreaming && !nativeTools;
                 var payload = new Dictionary<string, object> { { "model", _model }, { "messages", messages },
                     { "stream", stream } };
                 SetCompletionBudget(payload, 500);
-                if (settings.LlmNativeTools) payload["tools"] = DialogueTools.Definitions();
-                var response = Request("/chat/completions", serializer.Serialize(payload), token, stream ? onStreaming : null);
+                if (nativeTools) payload["tools"] = DialogueTools.Definitions();
+                Dictionary<string, object> response;
+                try
+                {
+                    response = Request("/chat/completions", serializer.Serialize(payload), token, stream ? onStreaming : null);
+                }
+                catch (InvalidOperationException error)
+                {
+                    if (round != 0 || !nativeTools || !IsToolCompatibilityError(error)) throw;
+                    nativeTools = false;
+                    messages[0] = new { role = "system", content = DialogueTools.Prompt(settings, now, false) };
+                    continue;
+                }
                 var message = At(Value(At(ArrayAt(response, "choices").FirstOrDefault()), "message"));
                 string reply = (Value(message, "content") as string ?? "").Trim();
                 object[] calls;
-                if (settings.LlmNativeTools) calls = ArrayAt(message, "tool_calls");
+                if (nativeTools) calls = ArrayAt(message, "tool_calls");
                 else
                 {
                     string json = Unwrap(reply);
-                    var envelope = json.StartsWith("{", StringComparison.Ordinal) ? At(serializer.DeserializeObject(json)) : null;
+                    var envelope = json.StartsWith("{", StringComparison.Ordinal) ? At(ParseToolJson(serializer, json)) : null;
                     calls = ArrayAt(envelope, "tool_calls");
                     if (envelope != null && calls.Length == 0) throw new InvalidOperationException("The model returned an invalid tool request.");
                 }
                 if (calls.Length == 0)
                 {
                     if (reply.Length == 0) throw new InvalidOperationException("The AI provider returned no reply.");
-                    return new DialogueReply { Text = reply, Tools = String.Join(", ", executed.ToArray()) };
+                    return new DialogueReply { Text = reply, Proposal = proposal, Tools = String.Join(", ", executed.ToArray()) };
                 }
-                if (calls.Length > 3 || round == 2) throw new InvalidOperationException("The conversation exceeded its local tool limit.");
+                if (calls.Length > 5 || round == 4) throw new InvalidOperationException("The conversation exceeded its local tool limit.");
                 var parsed = new List<DialogueCall>();
                 foreach (object raw in calls)
                 {
                     var obj = At(raw);
-                    var data = settings.LlmNativeTools ? At(Value(obj, "function")) : obj;
+                    var data = nativeTools ? At(Value(obj, "function")) : obj;
                     object args = Value(data, "arguments");
-                    if (settings.LlmNativeTools && args is string) args = serializer.DeserializeObject((string)args);
+                    if (nativeTools && args is string) args = ParseToolJson(serializer, (string)args);
                     var call = new DialogueCall { Name = Value(data, "name") as string, Arguments = At(args),
                         Id = Value(obj, "id") as string };
-                    if (!DialogueTools.Valid(call) || (settings.LlmNativeTools && String.IsNullOrWhiteSpace(call.Id)))
+                    if (!DialogueTools.Valid(call) || (nativeTools && String.IsNullOrWhiteSpace(call.Id)))
                         throw new InvalidOperationException("The model requested an invalid or unsupported Aegis tool.");
                     parsed.Add(call);
                 }
-                if (parsed.Any(call => DialogueTools.IsWrite(call.Name)))
-                {
-                    if (parsed.Count != 1) throw new InvalidOperationException("The AI must propose one change at a time.");
-                    var proposal = DialogueTools.Proposal(parsed[0], TimeUtil.Now());
-                    if (proposal == null) throw new InvalidOperationException("The proposed change had invalid details.");
-                    executed.Add(parsed[0].Name + " (preview)");
-                    return new DialogueReply { Proposal = proposal, Tools = String.Join(", ", executed.ToArray()) };
-                }
-                if (settings.LlmNativeTools)
+                if (nativeTools)
                     messages.Add(new { role = "assistant", content = reply, tool_calls = calls });
                 else messages.Add(new { role = "assistant", content = reply });
                 foreach (var call in parsed)
                 {
                     token.ThrowIfCancellationRequested();
-                    string data = DialogueTools.Read(snapshot, settings, call, TimeUtil.Now());
+                    string data;
+                    if (DialogueTools.IsWrite(call.Name))
+                    {
+                        if (proposal != null)
+                            data = "Another change is already awaiting confirmation. This change was not applied.";
+                        else
+                        {
+                            proposal = DialogueTools.Proposal(call, now);
+                            data = proposal == null ? "Invalid change details. Nothing was applied."
+                                : "Proposed for local confirmation. Nothing has been applied.";
+                        }
+                    }
+                    else data = DialogueTools.Read(snapshot, settings, call, now);
                     executed.Add(call.Name);
-                    if (settings.LlmNativeTools) messages.Add(new { role = "tool", tool_call_id = call.Id, content = data });
+                    if (nativeTools) messages.Add(new { role = "tool", tool_call_id = call.Id, content = data });
                     else messages.Add(new { role = "user", content = serializer.Serialize(new { local_tool_result = call.Name, data }) });
                 }
             }
             throw new InvalidOperationException("The conversation exceeded its local tool limit.");
+        }
+
+        private static bool IsToolCompatibilityError(InvalidOperationException error)
+        {
+            return error.Message.StartsWith("HTTP 400:", StringComparison.Ordinal) ||
+                error.Message.StartsWith("HTTP 422:", StringComparison.Ordinal);
+        }
+
+        private static object ParseToolJson(JavaScriptSerializer serializer, string json)
+        {
+            try { return serializer.DeserializeObject(json); }
+            catch (ArgumentException) { throw new InvalidOperationException("The model returned malformed tool JSON."); }
         }
 
         private bool IsGroq { get { return String.Equals(_baseUrl, AiProviders.GroqBaseUrl, StringComparison.OrdinalIgnoreCase); } }

@@ -384,7 +384,7 @@ namespace Aegis.Windows
                 || parsed.Intent == CommandIntent.Focus || parsed.Intent == CommandIntent.Recall
                 || parsed.Intent == CommandIntent.Help || parsed.Intent == CommandIntent.Pause
                 || parsed.Intent == CommandIntent.Council;
-            bool useAi = settings.LlmEnabled && settings.LlmShareVoiceTranscript && !LocalFastPath(parsed, result.Transcript.ToLowerInvariant());
+            bool useAi = settings.LlmEnabled && settings.LlmShareVoiceTranscript;
             string finalCommand = result.Transcript;
             if (!readOnly && !useAi && parsed.Intent != CommandIntent.Unknown
                 && !VoiceConfirmDialog.Confirm(this, result, "Review this change before applying it.", out finalCommand))
@@ -436,9 +436,9 @@ namespace Aegis.Windows
             string source = fromVoice ? "voice" : "typed";
             CommandOutcome outcome = null;
             bool startAi = false;
-            bool startCouncil = false;
+
             string question = null;
-            AegisState councilSnapshot = null;
+
             lock (_stateGate)
             {
                 long now = TimeUtil.Now();
@@ -447,14 +447,7 @@ namespace Aegis.Windows
                     || !_store.Device.LlmEnabled || (fromVoice && !_store.Device.LlmShareVoiceTranscript)))
                     parsed = new ParsedCommand { Intent = CommandIntent.Focus };
                 _voiceIntent = parsed.Intent.ToString();
-                if (parsed.Intent == CommandIntent.Council && (!fromVoice || _store.Device.LlmShareVoiceTranscript) && _store.Device.LlmEnabled && _store.Device.CouncilUseLlm && !String.IsNullOrWhiteSpace(parsed.Query))
-                {
-                    startCouncil = true;
-                    question = parsed.Query;
-                    councilSnapshot = SnapshotStateLocked(_store.State);
-                }
-                else if (_store.Device.LlmEnabled && (!fromVoice || _store.Device.LlmShareVoiceTranscript)
-                    && !LocalFastPath(parsed, spokenKey) && !PrivateLocalRead(parsed, _store.Device))
+                if (_store.Device.LlmEnabled && (!fromVoice || _store.Device.LlmShareVoiceTranscript))
                 {
                     startAi = true;
                     question = AiAssistance.Question(text);
@@ -469,7 +462,6 @@ namespace Aegis.Windows
                     _store.SaveState();
                 }
             }
-            if (startCouncil) { StartCouncilWithLlm(question, councilSnapshot, fromVoice); return; }
             if (startAi) { StartAiQuestion(question, fromVoice, text); return; }
             if (outcome != null) PresentOutcome(outcome, fromVoice);
             RefreshAll();
@@ -637,28 +629,6 @@ namespace Aegis.Windows
             StartAiQuestion(text, false);
         }
 
-        private static bool PrivateLocalRead(ParsedCommand parsed, DeviceSettings device)
-        {
-            if (parsed.Intent != CommandIntent.Conversation) return false;
-            switch (parsed.Range)
-            {
-                case "schedule-range": case "agenda": case "free": return device.LlmMinimalContext || !device.LlmShareCalendar;
-                case "workload": return device.LlmMinimalContext || !device.LlmShareTasks;
-                case "neglect": case "productivity": return device.LlmMinimalContext || !device.LlmShareBehavior;
-                default: return false;
-            }
-        }
-
-        private static bool LocalFastPath(ParsedCommand parsed, string text)
-        {
-            return parsed.Intent == CommandIntent.Help || parsed.Intent == CommandIntent.Pause || parsed.Intent == CommandIntent.Council
-                || parsed.Intent == CommandIntent.Recall || parsed.Intent == CommandIntent.ListTasks
-                || parsed.Intent == CommandIntent.Agenda || parsed.Intent == CommandIntent.Focus
-                || parsed.Intent == CommandIntent.StartFocus || parsed.Intent == CommandIntent.TakeBreak
-                || parsed.Intent == CommandIntent.Conversation && (parsed.Range == "greeting" || parsed.Range == "clarify" || parsed.Range == "move")
-                || text.StartsWith("add task ", StringComparison.Ordinal);
-        }
-
         private void CancelDialogue()
         {
             _conversationTurn++;
@@ -743,6 +713,8 @@ namespace Aegis.Windows
                         AppendTranscript("Aegis", reply.FallbackNotice, Color.DarkOrange);
                     if (reply.Proposal != null)
                     {
+                        AppendTranscript("Aegis (AI)", reply.Text, Color.DarkGreen);
+                        if (!speakReply) Speak(ConversationSpeech(reply.Text), true);
                         CommandOutcome outcome;
                         long now = TimeUtil.Now();
                         _voiceIntent = reply.Proposal.Intent.ToString();
@@ -754,7 +726,7 @@ namespace Aegis.Windows
                             outcome = FinishOutcomeLocked(baseOutcome, now, "ai", speakReply);
                             if (outcome.Success) _store.SaveState();
                         }
-                        RememberDialogue(settings, question, outcome.Success ? "The user confirmed the proposed action." : "The proposed action was not applied.");
+                        RememberDialogue(settings, question, reply.Text + (outcome.Success ? "\nLocal confirmation applied the proposed action." : "\nThe proposed action was not applied."));
                         PresentOutcome(outcome, speakReply);
                         RefreshAll();
                         return;
@@ -784,6 +756,7 @@ namespace Aegis.Windows
             {
                 long now = TimeUtil.Now();
                 ParsedCommand fallback = _conversation.Parse(offlineText, now);
+                fallback.ReviewProposal = true;
                 if (fallback.Intent != CommandIntent.Unknown)
                 {
                     AppendTranscript("Offline", error, UiTheme.Warn);

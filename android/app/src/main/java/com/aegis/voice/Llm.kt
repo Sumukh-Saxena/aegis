@@ -41,60 +41,72 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
 
     internal fun converse(snapshot: AegisState, settings: DeviceSettings, question: String,
         history: List<DialogueMessage>, reserve: () -> Boolean, active: () -> Boolean, onStreaming: () -> Unit): DialogueReply {
+        var nativeTools = settings.llmNativeTools
+        val now = TimeUtil.now()
         val messages = JSONArray()
         fun message(role: String, content: String) = JSONObject().put("role", role).put("content", content)
-        messages.put(message("system", DialogueTools.prompt(settings, TimeUtil.now()) + "\nLocal time: " + TimeUtil.formatDateTime(TimeUtil.now())))
+        messages.put(message("system", DialogueTools.prompt(settings, now, nativeTools) + "\nLocal time: " + TimeUtil.formatDateTime(now)))
         if (!settings.llmMinimalContext && settings.llmShareHistory)
             history.forEach { messages.put(message(it.role, it.text.take(700))) }
         messages.put(message("user", question))
         val executed = mutableListOf<String>()
-        repeat(3) { round ->
+        var proposal: ParsedCommand? = null
+        repeat(5) { round ->
             check(active()) { "Cancelled." }
             check(reserve()) { "The daily AI request limit has been reached." }
             check(active()) { "Cancelled." }
-            val stream = settings.llmStreaming && !settings.llmNativeTools
+            val stream = settings.llmStreaming && !nativeTools
             val payload = JSONObject().put("model", model).put("messages", messages).put("stream", stream).also { setCompletionBudget(it, 500) }
-            if (settings.llmNativeTools) payload.put("tools", DialogueTools.definitions())
-            val response = request("/chat/completions", payload.toString(), if (stream) onStreaming else null, active)
+            if (nativeTools) payload.put("tools", DialogueTools.definitions())
+            val result = try {
+                request("/chat/completions", payload.toString(), if (stream) onStreaming else null, active)
+            } catch (failure: IllegalStateException) {
+                val detail = failure.message.orEmpty()
+                if (round != 0 || !nativeTools || !(detail.startsWith("HTTP 400:") || detail.startsWith("HTTP 422:"))) throw failure
+                nativeTools = false
+                messages.put(0, message("system", DialogueTools.prompt(settings, now, false)))
+                return@repeat
+            }
+            val response = result
                 .optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
             val reply = (response?.opt("content") as? String).orEmpty().trim()
-            val calls = if (settings.llmNativeTools) response?.optJSONArray("tool_calls") else {
+            val calls = if (nativeTools) response?.optJSONArray("tool_calls") else {
                 val json = unwrap(reply)
                 if (!json.startsWith("{")) null else JSONObject(json).optJSONArray("tool_calls")
                     ?.takeIf { it.length() > 0 } ?: error("The model returned an invalid tool request.")
             }
             if (calls == null || calls.length() == 0) {
                 check(reply.isNotEmpty()) { "The AI provider returned no reply." }
-                return DialogueReply(reply, executed.joinToString())
+                return DialogueReply(reply, executed.joinToString(), proposal)
             }
-            check(calls.length() <= 3 && round < 2) { "The conversation exceeded its local tool limit." }
+            check(calls.length() <= 5 && round < 4) { "The conversation exceeded its local tool limit." }
             val parsed = (0 until calls.length()).map { index ->
                 val item = calls.optJSONObject(index)
-                val data = if (settings.llmNativeTools) item?.optJSONObject("function") else item
+                val data = if (nativeTools) item?.optJSONObject("function") else item
                 val args = data?.opt("arguments")
-                val objectArgs = if (settings.llmNativeTools && args is String) runCatching { JSONObject(args) }.getOrNull()
+                val objectArgs = if (nativeTools && args is String) runCatching { JSONObject(args) }.getOrNull()
                     else args as? JSONObject
                 val call = DialogueCall(data?.optString("name").orEmpty(), objectArgs, item?.optString("id").orEmpty())
-                check(DialogueTools.valid(call) && (!settings.llmNativeTools || call.id.isNotBlank())) {
+                check(DialogueTools.valid(call) && (!nativeTools || call.id.isNotBlank())) {
                     "The model requested an invalid or unsupported Aegis tool."
                 }
                 call
             }
-            if (parsed.any { DialogueTools.isWrite(it.name) }) {
-                check(parsed.size == 1) { "The AI must propose one change at a time." }
-                val call = parsed.single()
-                val proposal = DialogueTools.proposal(call, TimeUtil.now()) ?: error("The proposed change had invalid details.")
-                executed += call.name + " (preview)"
-                return DialogueReply("", executed.joinToString(), proposal)
-            }
             val assistant = message("assistant", reply)
-            if (settings.llmNativeTools) assistant.put("tool_calls", calls)
+            if (nativeTools) assistant.put("tool_calls", calls)
             messages.put(assistant)
             for (call in parsed) {
                 check(active()) { "Cancelled." }
-                val data = DialogueTools.read(snapshot, settings, call, TimeUtil.now())
+                val data = if (DialogueTools.isWrite(call.name)) {
+                    if (proposal != null) "Another change is already awaiting confirmation. This change was not applied."
+                    else {
+                        proposal = DialogueTools.proposal(call, now)
+                        if (proposal == null) "Invalid change details. Nothing was applied."
+                        else "Proposed for local confirmation. Nothing has been applied."
+                    }
+                } else DialogueTools.read(snapshot, settings, call, now)
                 executed += call.name
-                if (settings.llmNativeTools) messages.put(message("tool", data).put("tool_call_id", call.id))
+                if (nativeTools) messages.put(message("tool", data).put("tool_call_id", call.id))
                 else messages.put(message("user", JSONObject().put("local_tool_result", call.name).put("data", data).toString()))
             }
         }
