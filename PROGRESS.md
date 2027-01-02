@@ -151,3 +151,9 @@ Last updated: 2026-12-31 (session 4 — Reliability, Intelligence & Autonomy Upg
 - Isolated Ollama 0.40.26 logs showed a 109-second GPU bootstrap before selecting CUDA on the RTX 3050. A cold request expired in the scheduler before generation. The setup guide documents the startup delay, and the selected local model and provider settings were preserved.
 - The rebuilt Windows app completed the short synthesized-speech turn through live Whisper and Groq, then played the reply through native speech. The Android build and 44-test suite were current. No live Calendar grant or Orpheus waveform was obtained.
 - The long Ollama probe also timed out at 120 seconds during model load or warm-up. CUDA had accepted all model layers, so the measured blocker is runner startup, rather than model discovery or absence of the installed model. The isolated diagnostic server was stopped.
+
+## Settings tab rendering correction
+
+- Attached the missing `TableLayoutPanel` to the Focus, Briefings, Voice, AI, Calendar, Transcription and Sync pages in Windows `SettingsForm.cs`, and corrected the Sync validation tab index from Calendar (6) to Sync (7).
+- Verified all eight settings tabs render with visible, scrollable content and completed a 28-field save/reload round trip covering shared settings, device settings and encrypted secrets. Audited the Android settings dialog: its single `ScrollView` already contains every field.
+- Rebuilt `windows/bin/Aegis.exe` and passed 547 Windows core checks plus the Android unit test suite.

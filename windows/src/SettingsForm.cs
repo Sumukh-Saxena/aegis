@@ -378,6 +378,7 @@ namespace Aegis.Windows
             _allowCommunication.AutoSize = true;
             AddControl(table, _allowCommunication);
             AddHint(table, "Interventions apply only to apps classified as distraction and run only while activity tracking is enabled on the Activity tab. Intentional breaks, planned recreation (ask Aegis to take a break), educational use and essential communication are respected. Focus-overrun alerts tell you what later commitment is being displaced and a recommended stop time. No OS security or monitoring bypass is used.");
+            page.Controls.Add(table);
             return page;
         }
 
@@ -402,6 +403,7 @@ namespace Aegis.Windows
             AddRow(table, "Weekly review day", _weeklyDay);
             AddRow(table, "Weekly review time", _weeklyTime);
             AddHint(table, "Scheduled briefings are off by default and run only while Aegis is running on this PC. They are skipped during quiet hours (see the Voice tab) and delivered once per scheduled day. You can always ask for a morning, evening or weekly briefing manually from the Now tab, by typing 'briefing' / 'weekly briefing', or by voice.");
+            page.Controls.Add(table);
             return page;
         }
 
@@ -486,6 +488,7 @@ namespace Aegis.Windows
             AddHint(table, "Diagnostics — Installed SAPI languages: " + recList
                 + Environment.NewLine + "Last recognition: " + lastRec);
             AddHint(table, "Aegis speaks replies automatically. Set volume to zero to mute. Reminders respect quiet hours. The microphone opens only when you request it.");
+            page.Controls.Add(table);
             return page;
         }
 
@@ -626,6 +629,7 @@ namespace Aegis.Windows
             _councilUseLlm.AutoSize = true;
             AddControl(table, _councilUseLlm);
             AddHint(table, "The API key is encrypted on this device. The daily limit covers chat and the Council advisor.");
+            page.Controls.Add(table);
             return page;
         }
 
@@ -649,6 +653,7 @@ namespace Aegis.Windows
             _googleCalendarId.Width = 340;
             AddRow(table, "Google calendar ID", _googleCalendarId);
             AddHint(table, "Leave the calendar ID as primary for your main calendar. Save these fields and choose Connect Google in Workspace > Calendar to authorize in your browser.");
+            page.Controls.Add(table);
             return page;
         }
 
@@ -686,6 +691,7 @@ namespace Aegis.Windows
             test.Click += delegate { TestTranscription(test); };
             AddHint(table, "Remote transcription sends the active microphone recording and vocabulary hints to the selected endpoint. Aegis keeps this audio in memory. Android and Windows can connect directly. The Voice tab controls local recognition and synthesis.");
             FormClosed += delegate { if (_transcriptionTest != null) _transcriptionTest.Dispose(); };
+            page.Controls.Add(table);
             return page;
         }
 
@@ -823,6 +829,7 @@ namespace Aegis.Windows
             AddHint(table, "Sync is device-to-device over your local network and optional; no cloud account is involved. The same passphrase must be set on both devices. State is encrypted on the device (PBKDF2-HMAC-SHA1, 120000 iterations, AES-256-CBC + HMAC-SHA256) before it is sent; the server only merges the newest changes and returns encrypted merged state. Open TCP port on this PC if Windows Firewall asks. The passphrase is stored encrypted with Windows DPAPI and is never synced or exported.");
             AddHint(table, "To sync PC -> Android: set this PC's peer URL on Android to http://<this-PC-IP>:<port> and run sync there. To sync Android -> PC: enter http://<android-ip>:<port> above and press Sync now. Peer URL format: http://192.168.1.10:8765");
             AddHint(table, "Backup and recovery: use 'Backup / restore' on the Now tab to export or import a passphrase-encrypted backup file. Local state is also protected against corruption: state.json.bak is kept and unreadable files are quarantined automatically.");
+            page.Controls.Add(table);
             return page;
         }
 
@@ -1019,7 +1026,7 @@ namespace Aegis.Windows
         {
             if (_syncServerEnabled.Checked && String.IsNullOrWhiteSpace(_syncPassphrase.Text))
             {
-                _tabs.SelectedIndex = 6;
+                _tabs.SelectedIndex = 7;
                 Ui.Info(this, "Set a sync passphrase before enabling the sync server. Use the same passphrase on both devices.");
                 _syncPassphrase.Focus();
                 return false;
