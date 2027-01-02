@@ -191,7 +191,7 @@ namespace Aegis.Windows
             _reasoningModel.Text = String.IsNullOrWhiteSpace(device.LlmModel) ? AiProviders.GroqReasoningModel : device.LlmModel;
             _sttModel.Text = String.IsNullOrWhiteSpace(device.TranscriptionModel) ? AiProviders.GroqSttModel : device.TranscriptionModel;
             _ttsModel.Text = String.IsNullOrWhiteSpace(device.TtsModel) ? AiProviders.GroqTtsModel : device.TtsModel;
-            _ttsVoice.Text = String.IsNullOrWhiteSpace(device.TtsVoice) ? "troy" : device.TtsVoice;
+            _ttsVoice.Text = String.IsNullOrWhiteSpace(device.TtsVoice) ? "autumn" : device.TtsVoice;
             _remoteSpeech.Checked = device.TranscriptionEnabled;
             _shareTranscript.Checked = device.LlmShareVoiceTranscript;
             _cloudTts.Checked = device.UseCloudTts;
@@ -215,7 +215,7 @@ namespace Aegis.Windows
                 UseCloudTts = _cloudTts.Checked,
                 TtsBaseUrl = AiProviders.GroqTtsUrl,
                 TtsModel = _ttsModel.Text.Trim(),
-                TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "troy" : _ttsVoice.Text.Trim(),
+                TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "autumn" : _ttsVoice.Text.Trim(),
                 LlmFallbackEnabled = _fallbackEnabled.Checked,
                 LlmFallbackBaseUrl = _fallbackUrl.Text.Trim(),
                 LlmFallbackModel = _fallbackModel.Text.Trim()

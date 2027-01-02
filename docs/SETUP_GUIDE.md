@@ -41,6 +41,12 @@ ColorOS aggressively kills background apps and delays alarms unless explicitly p
 5. **Quick Settings Voice Tile:** Pull down the Quick Settings shade → Edit tiles → drag **Aegis Voice** into active tiles. Tapping it opens Aegis for a single push-to-talk command (never listens in the background).
 6. **Alarm timing note:** Aegis deliberately does not request exact-alarm special permission; reminders and briefings use Android's idle-tolerant inexact alarms (`setAndAllowWhileIdle`). Under strict Doze or ColorOS sleep modes, reminders may arrive slightly late.
 
+### Transfer and verify Aegis.apk
+
+Use the named, debug-signed APK at `android/app/build/outputs/apk/debug/Aegis.apk`. After `assembleDebug`, copy `app-debug.apk` to that name. Renaming the file preserves its signing certificate. Transfer the APK itself to the phone, open it from Files, and allow that source to install apps if prompted. The minimum supported Android version is 8.0 (API 26).
+
+For a USB or emulator test, run `adb install -r Aegis.apk`. If Android reports a signature mismatch, get an APK signed with the same key as the installed Aegis build. If the original key is unavailable, export an encrypted backup before replacing that installation. A copy that arrives damaged or incomplete should be transferred again and checked with `Get-FileHash -Algorithm SHA256 Aegis.apk` and `apksigner verify --verbose --print-certs Aegis.apk`. [Android adb installation](https://developer.android.com/tools/adb#move)
+
 ## 3. Voice Feature Setup
 
 ### Windows
@@ -132,6 +138,12 @@ Interventions escalate from a notification to a direct warning and then speech i
 - **Preview voice** tests playback. Configure speed and volume in Voice settings or use **Actions > Mute voice** to silence replies without changing the configured level. **Stop speech** interrupts playback. Pressing Mic stops playback before capture begins.
 - Aegis speaks conversational replies automatically. Reminder and focus speech follow the reminder setting and quiet hours. Cloud voice is optional and falls back to the native device voice.
 
+### Voice selection
+
+New Groq voice setups use **Autumn**, a feminine English Orpheus voice available on Groq's free plan. Existing voice choices are retained. Select `autumn` in **AI & Voice** and use **Preview voice** to evaluate it. Groq does not specify an Irish accent for this voice, and account-level model terms must be accepted before synthesis. Aegis uses native speech when cloud synthesis is unavailable. [Groq Orpheus](https://console.groq.com/docs/text-to-speech/orpheus) · [Groq free-plan limits](https://console.groq.com/docs/rate-limits)
+
+Microsoft Azure Speech **Emily** was the closest documented Irish-English feminine voice reviewed. Azure lists a free F0 tier, which uses a separate Azure Speech resource. Piper Cori is an offline British-English option that requires a local runtime and voice model. Aegis uses the existing Groq and native paths to keep setup and device load low. [Microsoft voice announcement](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/azure-ai-speech-text-to-speech-feb-2025-updates-new-hd-voices-and-more/4387263) · [Azure Speech pricing](https://azure.microsoft.com/pricing/details/speech/) · [Piper Cori publisher files](https://huggingface.co/rhasspy/piper-voices/tree/main/en/en_GB/cori)
+
 ### Choose speech transcription
 
 - Windows defaults to Windows SAPI. The Voice tab also supports a local Whisper CLI executable and model. Use a multilingual model with language **auto** for mixed-language speech.
@@ -156,6 +168,12 @@ If Ollama discovers `qwen3:4b` but generation times out, start Ollama before rel
 - **Minimal context** is enabled by default. Turn it off and choose the data to share with individual tools. **Include recent conversation turns** separately enables a bounded in-memory history. Changing Settings clears that history.
 - Enable **Use native function calling** for compatible models. Structured JSON mode supports models without native function calling and can stream replies. The app limits the number of tool rounds and previews task creation, progress, rescheduling, work blocks, recurring pauses, and memory changes before saving them.
 - The conversational daily limit counts each model request, including tool round trips. Rate-limited providers wait before accepting more requests. Aegis keeps offline features available and leaves the selected provider and model in your control.
+
+### Calendar questions and follow-ups
+
+Ask about this week, next week, a specific date range, or upcoming months. Aegis reads actual events and dated task and project deadlines that are shared with Groq. In AI settings, turn off **Minimal context** and enable the data categories you want Groq to use. Enable **recent conversation history** for follow-ups that refer to the previous answer. The local conversation path also understands week and month ranges and explicit ISO date ranges.
+
+An empty local result may accompany a failed sync, a missing Google authorization, or a range beyond the imported window. Check the Calendar status before treating an empty result as availability. Large matching lists show the number of records and allow you to narrow the range.
 
 ## 7. Document & Roadmap Import
 

@@ -254,6 +254,30 @@ namespace Aegis.Windows
             return LlmClient.IsValidEndpoint(value);
         }
 
+        internal static byte[] FinalizeWave(byte[] wav)
+        {
+            for (int offset = 12; offset <= wav.Length - 8;)
+            {
+                int remaining = wav.Length - offset - 8;
+                int length = BitConverter.ToInt32(wav, offset + 4);
+                bool data = wav[offset] == 'd' && wav[offset + 1] == 'a' && wav[offset + 2] == 't' && wav[offset + 3] == 'a';
+                // Orpheus can stream PCM with unknown RIFF and data sizes. They are known after download.
+                if (data && length == -1)
+                {
+                    Buffer.BlockCopy(BitConverter.GetBytes(remaining), 0, wav, offset + 4, 4);
+                    length = remaining;
+                }
+                if (length < 0 || length > remaining) throw new InvalidDataException("Invalid cloud voice WAV chunk length.");
+                if (data)
+                {
+                    Buffer.BlockCopy(BitConverter.GetBytes(wav.Length - 8), 0, wav, 4, 4);
+                    return wav;
+                }
+                offset += 8 + length + (length & 1);
+            }
+            throw new InvalidDataException("Cloud voice WAV did not contain audio data.");
+        }
+
         private static bool RequiresTerms(HttpWebResponse response)
         {
             try
@@ -287,7 +311,7 @@ namespace Aegis.Windows
             if (!IsEndpoint(url)) throw new InvalidOperationException("Enter a valid HTTP or HTTPS cloud voice endpoint.");
             string model = (settings.TtsModel ?? "").Trim();
             if (model.Length == 0) throw new InvalidOperationException("Set a cloud voice model in Settings.");
-            string voice = String.IsNullOrWhiteSpace(settings.TtsVoice) ? "troy" : settings.TtsVoice.Trim();
+            string voice = String.IsNullOrWhiteSpace(settings.TtsVoice) ? "autumn" : settings.TtsVoice.Trim();
             string key = ResolveKey(secrets);
             if (key.Length == 0) throw new InvalidOperationException("Set a Groq API key in Settings to use cloud voices.");
             DateTime retry;
@@ -339,7 +363,7 @@ namespace Aegis.Windows
                             if (wav.Length < 44 || wav[0] != (byte)'R' || wav[1] != (byte)'I' || wav[2] != (byte)'F' || wav[3] != (byte)'F'
                                 || wav[8] != (byte)'W' || wav[9] != (byte)'A' || wav[10] != (byte)'V' || wav[11] != (byte)'E')
                                 throw new InvalidOperationException("Cloud voice returned an unexpected audio format.");
-                            return wav;
+                            return FinalizeWave(wav);
                         }
                     }
                 }

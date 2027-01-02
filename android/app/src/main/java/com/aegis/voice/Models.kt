@@ -381,7 +381,7 @@ class DeviceSettings {
     var useCloudTts: Boolean = false
     var ttsBaseUrl: String = "https://api.groq.com/openai/v1/audio/speech"
     var ttsModel: String = "canopylabs/orpheus-v1-english"
-    var ttsVoice: String = "troy"
+    var ttsVoice: String = "autumn"
     var llmFallbackEnabled: Boolean = true
     var llmFallbackBaseUrl: String = "http://localhost:11434/v1"
     var llmFallbackModel: String = "qwen3:4b"
@@ -428,7 +428,7 @@ class DeviceSettings {
         if (syncPort <= 0 || syncPort > 65535) syncPort = 8765
         if (ttsBaseUrl.isEmpty()) ttsBaseUrl = "https://api.groq.com/openai/v1/audio/speech"
         if (ttsModel.isEmpty()) ttsModel = "canopylabs/orpheus-v1-english"
-        if (ttsVoice.isEmpty()) ttsVoice = "troy"
+        if (ttsVoice.isEmpty()) ttsVoice = "autumn"
         if (llmFallbackBaseUrl.isEmpty()) llmFallbackBaseUrl = "http://localhost:11434/v1"
         if (llmFallbackModel.isEmpty()) llmFallbackModel = "qwen3:4b"
         if (focusState !in setOf("idle", "active", "paused", "break")) focusState = "idle"

@@ -15,6 +15,24 @@ import java.time.LocalDate
 
 /** Tests for Google Calendar parsing, OAuth URL building, loopback redirect receiver and idempotent event merge. */
 class GoogleCalendarTest {
+
+    @Test
+    fun conversationalWeekAndFollowUpUseLocalRecordsAndSyncStatus() {
+        val state = AegisState()
+        val ask = ConversationSession()
+        val now = Instant.parse("2027-01-12T12:00:00Z").toEpochMilli()
+        val range = ask.parse("What's on my calendar next week?", now)
+        assertEqual("schedule-range", range.range, "next week parsed")
+        state.events.add(CalendarEvent().apply {
+            title = "Range fixture event"; startAt = range.startAt + 3600000; endAt = range.startAt + 7200000
+        })
+        state.tasks.add(TaskItem().apply { title = "Range fixture deadline"; dueAt = range.startAt + 10800000 })
+        val device = DeviceSettings().apply { lastGoogleSyncError = "fixture failure" }
+        val reply = ask.execute(state, range, now, "test", device).message
+        assertTrue(reply.contains("Range fixture event") && reply.contains("Range fixture deadline") && reply.contains("sync failed"), "grounded reply")
+        assertEqual("schedule-range", ask.parse("What about next month?", now).range, "follow-up parsed")
+    }
+
     @Test
     fun independentCalendarImportsMergeOnce() {
         val local = AegisState()

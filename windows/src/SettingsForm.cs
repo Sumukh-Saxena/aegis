@@ -546,7 +546,7 @@ namespace Aegis.Windows
             AddControl(table, _useCloudTts);
             AddRow(table, "Cloud voice endpoint", _ttsBaseUrl);
             AddRow(table, "Cloud voice model", _ttsModel);
-            AddRow(table, "Cloud voice name (for example troy)", _ttsVoice);
+            AddRow(table, "Cloud voice name (for example autumn)", _ttsVoice);
             AddControl(table, _fallbackEnabled);
             AddRow(table, "Local Ollama fallback URL (localhost only)", _fallbackBaseUrl);
             AddRow(table, "Installed local fallback model (recommended qwen3:4b)", _fallbackModel);
@@ -579,7 +579,7 @@ namespace Aegis.Windows
                 preview.UseCloudTts = _useCloudTts.Checked;
                 preview.TtsBaseUrl = _ttsBaseUrl.Text.Trim();
                 preview.TtsModel = _ttsModel.Text.Trim();
-                preview.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "troy" : _ttsVoice.Text.Trim();
+                preview.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "autumn" : _ttsVoice.Text.Trim();
                 LocalSecrets testSecrets = new LocalSecrets { LlmApiKey = _llmApiKey.Text.Trim() };
                 testCloudVoice.Enabled = false;
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -1010,7 +1010,7 @@ namespace Aegis.Windows
             temp.UseCloudTts = _useCloudTts.Checked;
             temp.TtsBaseUrl = _ttsBaseUrl.Text.Trim();
             temp.TtsModel = _ttsModel.Text.Trim();
-            temp.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "troy" : _ttsVoice.Text.Trim();
+            temp.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "autumn" : _ttsVoice.Text.Trim();
             LocalSecrets testSecrets = new LocalSecrets { LlmApiKey = _llmApiKey.Text.Trim() };
             try
             {
@@ -1132,7 +1132,7 @@ namespace Aegis.Windows
             _device.UseCloudTts = _useCloudTts.Checked;
             _device.TtsBaseUrl = _ttsBaseUrl.Text.Trim();
             _device.TtsModel = _ttsModel.Text.Trim();
-            _device.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "troy" : _ttsVoice.Text.Trim();
+            _device.TtsVoice = String.IsNullOrWhiteSpace(_ttsVoice.Text) ? "autumn" : _ttsVoice.Text.Trim();
             _device.LlmFallbackEnabled = _fallbackEnabled.Checked;
             _device.LlmFallbackBaseUrl = _fallbackBaseUrl.Text.Trim();
             _device.LlmFallbackModel = _fallbackModel.Text.Trim();

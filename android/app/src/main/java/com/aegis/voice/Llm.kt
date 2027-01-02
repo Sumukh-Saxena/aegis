@@ -43,7 +43,7 @@ class LlmClient(baseUrl: String?, model: String?, apiKey: String?) {
         history: List<DialogueMessage>, reserve: () -> Boolean, active: () -> Boolean, onStreaming: () -> Unit): DialogueReply {
         val messages = JSONArray()
         fun message(role: String, content: String) = JSONObject().put("role", role).put("content", content)
-        messages.put(message("system", DialogueTools.prompt(settings) + "\nLocal time: " + TimeUtil.formatDateTime(TimeUtil.now())))
+        messages.put(message("system", DialogueTools.prompt(settings, TimeUtil.now()) + "\nLocal time: " + TimeUtil.formatDateTime(TimeUtil.now())))
         if (!settings.llmMinimalContext && settings.llmShareHistory)
             history.forEach { messages.put(message(it.role, it.text.take(700))) }
         messages.put(message("user", question))

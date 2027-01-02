@@ -693,7 +693,7 @@ object EntityDialogs {
         val ttsEnabled = UiStyle.checkBox(activity, "Use Groq cloud text-to-speech (falls back to offline voice)", d.useCloudTts)
         val ttsUrl = UiStyle.textField(activity, "Cloud voice endpoint", d.ttsBaseUrl)
         val ttsModel = UiStyle.textField(activity, "Cloud voice model", d.ttsModel)
-        val ttsVoice = UiStyle.textField(activity, "Cloud voice name (for example troy)", d.ttsVoice)
+        val ttsVoice = UiStyle.textField(activity, "Cloud voice name (for example autumn)", d.ttsVoice)
         val fallbackEnabled = UiStyle.checkBox(activity, "Fall back to local Ollama when primary is unavailable", d.llmFallbackEnabled)
         val fallbackUrl = UiStyle.textField(activity, "Local fallback URL (localhost only)", d.llmFallbackBaseUrl)
         val fallbackModel = UiStyle.textField(activity, "Installed local fallback model", d.llmFallbackModel)
@@ -1087,7 +1087,7 @@ object EntityDialogs {
                         dev.useCloudTts = ttsEnabled.isChecked
                         dev.ttsBaseUrl = ttsUrl.text.toString().trim()
                         dev.ttsModel = ttsModel.text.toString().trim()
-                        dev.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "troy" }
+                        dev.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "autumn" }
                         dev.llmFallbackEnabled = fallbackEnabled.isChecked
                         dev.llmFallbackBaseUrl = fallbackUrl.text.toString().trim()
                         dev.llmFallbackModel = fallbackModel.text.toString().trim()
@@ -1158,7 +1158,7 @@ object EntityDialogs {
         val reasoningModel = UiStyle.textField(activity, "Reasoning model", device.llmModel.ifBlank { AiProviders.GROQ_REASONING_MODEL })
         val transcriptionModel = UiStyle.textField(activity, "Speech recognition model", device.transcriptionModel.ifBlank { AiProviders.GROQ_STT_MODEL })
         val ttsModel = UiStyle.textField(activity, "Cloud voice model", device.ttsModel.ifBlank { AiProviders.GROQ_TTS_MODEL })
-        val ttsVoice = UiStyle.textField(activity, "Cloud voice (for example troy)", device.ttsVoice.ifBlank { "troy" })
+        val ttsVoice = UiStyle.textField(activity, "Cloud voice (for example autumn)", device.ttsVoice.ifBlank { "autumn" })
         val shareAudio = UiStyle.checkBox(activity, "Send microphone recordings to Groq Whisper for transcription", device.transcriptionEnabled)
         val shareVoice = UiStyle.checkBox(activity, "Send voice transcripts to the reasoning provider", device.llmShareVoiceTranscript)
         val useCloudTts = UiStyle.checkBox(activity, "Use Groq cloud voice when available (falls back to offline voice)", device.useCloudTts)
@@ -1198,7 +1198,7 @@ object EntityDialogs {
             llmShareVoiceTranscript = shareVoice.isChecked
             ttsBaseUrl = AiProviders.GROQ_TTS_URL
             this.ttsModel = ttsModel.text.toString().trim().ifBlank { AiProviders.GROQ_TTS_MODEL }
-            this.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "troy" }
+            this.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "autumn" }
             this.useCloudTts = useCloudTts.isChecked
         }
         fun draftSecrets(): LocalSecrets = LocalSecrets().apply {
@@ -1308,7 +1308,7 @@ object EntityDialogs {
         this.llmBaseUrl = llmBaseUrl.text.toString().trim()
         ttsBaseUrl = ttsUrl.text.toString().trim()
         this.ttsModel = ttsModel.text.toString().trim()
-        this.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "troy" }
+        this.ttsVoice = ttsVoice.text.toString().trim().ifBlank { "autumn" }
         this.useCloudTts = useCloudTts
     }
 

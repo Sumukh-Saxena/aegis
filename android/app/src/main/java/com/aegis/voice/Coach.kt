@@ -585,7 +585,7 @@ object Onboarding {
         device.llmEnabled = true
         device.ttsBaseUrl = AiProviders.GROQ_TTS_URL
         device.ttsModel = AiProviders.GROQ_TTS_MODEL
-        if (device.ttsVoice.isBlank()) device.ttsVoice = "troy"
+        if (device.ttsVoice.isBlank()) device.ttsVoice = "autumn"
         device.llmFallbackBaseUrl = AiProviders.OLLAMA_BASE_URL
         device.llmFallbackModel = AiProviders.OLLAMA_RECOMMENDED_MODEL
         device.llmFallbackEnabled = false

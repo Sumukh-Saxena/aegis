@@ -83,6 +83,18 @@ namespace Aegis.Windows.Tests
 
         private static void RunConversationTests(long now)
         {
+            AegisState calendarState = NewState();
+            var calendarSession = new ConversationSession();
+            ParsedCommand period = calendarSession.Parse("What's on my calendar next week?", now);
+            AssertEqual("schedule-range", period.Range, "calendar conversation: week range recognized");
+            calendarState.Events.Add(new CalendarEvent { Title = "Range fixture event", StartAt = period.StartAt + 3600000, EndAt = period.StartAt + 7200000 });
+            calendarState.Tasks.Add(new TaskItem { Title = "Range fixture deadline", DueAt = period.StartAt + 10800000 });
+            var privacy = new DeviceSettings { LastGoogleSyncError = "fixture failure" };
+            string answer = calendarSession.Execute(calendarState, period, now, "test", privacy).Message;
+            AssertEqual(true, answer.Contains("Range fixture event") && answer.Contains("Range fixture deadline") && answer.Contains("sync failed"),
+                "calendar conversation: range contains records and reports failure");
+            AssertEqual("schedule-range", calendarSession.Parse("What about next month?", now).Range, "calendar conversation: range follow-up");
+
             AegisState state = NewState();
             var session = new ConversationSession();
             Func<string, CommandOutcome> say = text => session.Execute(state, session.Parse(text, now), now, "voice");
@@ -160,6 +172,10 @@ namespace Aegis.Windows.Tests
 
         private static void RunAiAssistanceTests(long now)
         {
+            byte[] wave = GroqSpeech.FinalizeWave(Convert.FromBase64String("UklGRv////9XQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0Yf////8AAA=="));
+            AssertEqual(wave.Length - 8, BitConverter.ToInt32(wave, 4), "cloud voice RIFF size includes the buffered audio");
+            AssertEqual(2, BitConverter.ToInt32(wave, 40), "cloud voice data placeholder is finalized");
+
             var state = NewState();
             Run(state, "add task confidential draft", now);
             state.Memories.Add(new MemoryItem { Title = "private memory" });

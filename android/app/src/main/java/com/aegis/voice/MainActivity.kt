@@ -798,7 +798,12 @@ class MainActivity : Activity() {
         val (googleStatus, events, connected) = app.withState { store ->
             val conn = store.device.googleConnected
             val last = if (store.device.lastGoogleSyncAt > 0) "Last synced ${TimeUtil.formatDateTime(store.device.lastGoogleSyncAt)}" else "Not synced yet"
-            val status = if (conn) "Google Calendar connected (read-only). $last" else "Google Calendar is ready to connect through Google Play services."
+            val lastError = app.withState { it.device.lastGoogleSyncError }
+            val status = when {
+                lastError.isNotBlank() -> "Google Calendar sync failed. Cached entries may be incomplete. $lastError"
+                conn -> "Google Calendar connected (read-only). $last"
+                else -> "Google Calendar is ready to connect through Google Play services."
+            }
             val from = TimeUtil.now() - 86400000L
             val evs = store.state.events.filter { !it.deleted && it.endAt >= from }.sortedBy { it.startAt }
             Triple(status, evs, conn)
@@ -1188,7 +1193,7 @@ class MainActivity : Activity() {
         val outcome = app.withState { store ->
             val result = if (parsed.intent == CommandIntent.START_FOCUS || parsed.intent == CommandIntent.TAKE_BREAK)
                 executeFocusIntentLocked(store, parsed, now)
-            else conversation.execute(store.state, parsed, now, source)
+            else conversation.execute(store.state, parsed, now, source, store.device)
             if (result.success && !result.needsChoice && !result.needsConfirmation) store.saveState()
             result
         }
@@ -1308,7 +1313,7 @@ class MainActivity : Activity() {
 
     private fun privateLocalRead(parsed: ParsedCommand, device: DeviceSettings): Boolean =
         parsed.intent == CommandIntent.CONVERSATION && when (parsed.range) {
-            "agenda", "free" -> device.llmMinimalContext || !device.llmShareCalendar
+            "schedule-range", "agenda", "free" -> device.llmMinimalContext || !device.llmShareCalendar
             "workload" -> device.llmMinimalContext || !device.llmShareTasks
             "neglect", "productivity" -> device.llmMinimalContext || !device.llmShareBehavior
             else -> false
@@ -1430,7 +1435,7 @@ class MainActivity : Activity() {
                 val response = app.withState { store ->
                     val local = if (fallback.intent == CommandIntent.START_FOCUS || fallback.intent == CommandIntent.TAKE_BREAK)
                         executeFocusIntentLocked(store, fallback, now)
-                    else conversation.execute(store.state, fallback, now, "offline")
+                    else conversation.execute(store.state, fallback, now, "offline", store.device)
                     if (local.success && !local.needsChoice && !local.needsConfirmation) store.saveState()
                     local
                 }

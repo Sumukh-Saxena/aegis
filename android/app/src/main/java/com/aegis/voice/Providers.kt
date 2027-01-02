@@ -8,6 +8,8 @@ import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -181,6 +183,28 @@ object GroqSpeech {
 
     fun isEndpoint(value: String): Boolean = LlmClient.isValidEndpoint(value)
 
+    internal fun finalizeWave(wav: ByteArray): ByteArray {
+        val header = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN)
+        var offset = 12
+        while (offset <= wav.size - 8) {
+            val remaining = wav.size - offset - 8
+            var length = header.getInt(offset + 4)
+            val data = String(wav, offset, 4, Charsets.US_ASCII) == "data"
+            // The streamed PCM size is known once the full response is buffered.
+            if (data && length == -1) {
+                length = remaining
+                header.putInt(offset + 4, length)
+            }
+            check(length in 0..remaining) { "Invalid cloud voice WAV chunk length." }
+            if (data) {
+                header.putInt(4, wav.size - 8)
+                return wav
+            }
+            offset += 8 + length + (length and 1)
+        }
+        error("Cloud voice WAV did not contain audio data.")
+    }
+
     fun synthesize(settings: DeviceSettings, secrets: LocalSecrets, text: String, active: () -> Boolean = { true }): ByteArray {
         val input = text.trim()
         check(input.isNotEmpty()) { "There is nothing to speak." }
@@ -189,7 +213,7 @@ object GroqSpeech {
         check(isEndpoint(url)) { "Enter a valid HTTP or HTTPS cloud voice endpoint." }
         val model = settings.ttsModel.trim()
         check(model.isNotEmpty()) { "Set a cloud voice model in Settings." }
-        val voice = settings.ttsVoice.trim().ifEmpty { "troy" }
+        val voice = settings.ttsVoice.trim().ifEmpty { "autumn" }
         val key = resolveKey(secrets)
         check(key.isNotEmpty()) { "Set a Groq API key in Settings to use cloud voices." }
         check((retryAt[url] ?: 0L) <= System.currentTimeMillis()) { "The cloud voice provider is temporarily rate limited." }
@@ -249,7 +273,7 @@ object GroqSpeech {
             val header = "RIFF"
             check(wav.size >= 44 && String(wav, 0, 4, Charsets.US_ASCII) == header &&
                 String(wav, 8, 4, Charsets.US_ASCII) == "WAVE") { "Cloud voice returned an unexpected audio format." }
-            return wav
+            return finalizeWave(wav)
         } catch (timeout: SocketTimeoutException) {
             error("Cloud voice request timed out.")
         } catch (io: IOException) {

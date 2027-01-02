@@ -92,6 +92,14 @@ namespace Aegis.Windows
                 }
             }
 
+            bool calendarQuestion = HasAny(words, "schedule", "agenda", "calendar", "deadlines", "commitments")
+                || key.StartsWith("what do i have") || key.StartsWith("what have i got") || key.StartsWith("what is on");
+            if (calendarQuestion || (_dayIntent != null && (_dayIntent == "agenda" || _dayIntent == "schedule-range")))
+            {
+                ParsedCommand range = ParseRange(key, now);
+                if (range != null) return range;
+            }
+
             Match date = Regex.Match(key, @"\b(today|tomorrow|(?:(?:this|next) )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|\d{4}-\d{2}-\d{2})\b");
             string period = Regex.Match(key, @"\b(morning|afternoon|evening|tonight)\b").Value;
             bool followUp = _dayIntent != null && (dateOnly || (period.Length > 0 && Regex.IsMatch(key, @"^(?:and |what about |how about )")));
@@ -124,6 +132,48 @@ namespace Aegis.Windows
             return new ParsedCommand { Intent = CommandIntent.Conversation, Range = intent, Text = text };
         }
 
+        private static ParsedCommand ParseRange(string text, long now)
+        {
+            Match relative = Regex.Match(text, @"\b(?:(this|next) (week|month)|(?:next|upcoming) (?:(\d{1,2}) )?months)\b");
+            Match explicitDates = Regex.Match(text, @"\b(\d{4}-\d{2}-\d{2})\s+(?:to|through|until|and)\s+(\d{4}-\d{2}-\d{2})\b");
+            DateTime start, end;
+            if (explicitDates.Success)
+            {
+                if (!DateTime.TryParseExact(explicitDates.Groups[1].Value, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out start)
+                    || !DateTime.TryParseExact(explicitDates.Groups[2].Value, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out end)
+                    || end < start || start.Year < 1900 || end.Year > 9998) return null;
+            }
+            else if (relative.Success)
+            {
+                DateTime day = TimeUtil.MillsToLocal(now).Date;
+                bool next = relative.Groups[1].Value == "next";
+                string unit = relative.Groups[2].Value;
+                if (unit == "week")
+                {
+                    start = day.AddDays(-(((int)day.DayOfWeek + 6) % 7) + (next ? 7 : 0));
+                    end = start.AddDays(6);
+                }
+                else if (unit == "month")
+                {
+                    start = new DateTime(day.Year, day.Month, 1).AddMonths(next ? 1 : 0);
+                    end = start.AddMonths(1).AddDays(-1);
+                }
+                else
+                {
+                    int months;
+                    if (!Int32.TryParse(relative.Groups[3].Value, out months)) months = 3;
+                    if (months < 1) return null;
+                    start = day;
+                    end = day.AddMonths(months).AddDays(-1);
+                }
+            }
+            else return null;
+            var request = Reply("schedule-range");
+            request.StartAt = TimeUtil.DayStart(start);
+            request.EndAt = TimeUtil.DayStart(end);
+            return request;
+        }
+
         private static ParsedCommand Day(string intent, string date, string period, long now, long fallback)
         {
             var cmd = Reply(intent, period);
@@ -141,8 +191,17 @@ namespace Aegis.Windows
             return new ParsedCommand { Intent = CommandIntent.RescheduleTask, Title = title, DueAt = due };
         }
 
-        public CommandOutcome Execute(AegisState state, ParsedCommand cmd, long now, string source)
+        public CommandOutcome Execute(AegisState state, ParsedCommand cmd, long now, string source, DeviceSettings device = null)
         {
+            if (cmd.Intent == CommandIntent.Conversation && cmd.Range == "schedule-range")
+            {
+                _dayIntent = cmd.Range;
+                _day = cmd.StartAt;
+                _period = "";
+                _taskId = "";
+                _moveTitle = null;
+                return CommandProcessor.Success(DialogueTools.ScheduleRows(state, device, TimeUtil.MillsToLocal(cmd.StartAt).Date, TimeUtil.MillsToLocal(cmd.EndAt).Date));
+            }
             string previousTask = _taskId;
             _taskId = "";
             _moveTitle = null;
@@ -232,7 +291,13 @@ namespace Aegis.Windows
                     _dayIntent = cmd.Range;
                     _period = cmd.Text;
                     _day = cmd.DueAt;
-                    return DescribeDay(state, cmd, now);
+                    CommandOutcome day = DescribeDay(state, cmd, now);
+                    if (device != null && (cmd.Range == "agenda" || cmd.Range == "free"))
+                    {
+                        DateTime localDate = TimeUtil.MillsToLocal(cmd.DueAt).Date;
+                        day.Message += " " + DialogueTools.CalendarCoverage(device, localDate, localDate, state.Settings);
+                    }
+                    return day;
             }
         }
 

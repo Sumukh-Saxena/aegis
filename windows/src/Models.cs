@@ -585,7 +585,7 @@ namespace Aegis.Windows
             UseCloudTts = false;
             TtsBaseUrl = "https://api.groq.com/openai/v1/audio/speech";
             TtsModel = "canopylabs/orpheus-v1-english";
-            TtsVoice = "troy";
+            TtsVoice = "autumn";
             LlmFallbackEnabled = true;
             LlmFallbackBaseUrl = "http://localhost:11434/v1";
             LlmFallbackModel = "qwen3:4b";
@@ -765,7 +765,7 @@ namespace Aegis.Windows
             if (LastWeeklyBriefingDate == null) LastWeeklyBriefingDate = "";
             if (TtsBaseUrl == null) TtsBaseUrl = "https://api.groq.com/openai/v1/audio/speech";
             if (TtsModel == null) TtsModel = "canopylabs/orpheus-v1-english";
-            if (TtsVoice == null) TtsVoice = "troy";
+            if (TtsVoice == null) TtsVoice = "autumn";
             if (LlmFallbackBaseUrl == null) LlmFallbackBaseUrl = "http://localhost:11434/v1";
             if (LlmFallbackModel == null) LlmFallbackModel = "qwen3:4b";
             if (String.IsNullOrEmpty(FocusState)) FocusState = "idle";

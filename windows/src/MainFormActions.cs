@@ -464,7 +464,7 @@ namespace Aegis.Windows
                 {
                     CommandOutcome baseOutcome = parsed.Intent == CommandIntent.StartFocus || parsed.Intent == CommandIntent.TakeBreak
                         ? ExecuteFocusIntentLocked(parsed, now)
-                        : _conversation.Execute(_store.State, parsed, now, source);
+                        : _conversation.Execute(_store.State, parsed, now, source, _store.Device);
                     outcome = FinishOutcomeLocked(baseOutcome, now, source, fromVoice);
                     _store.SaveState();
                 }
@@ -642,7 +642,7 @@ namespace Aegis.Windows
             if (parsed.Intent != CommandIntent.Conversation) return false;
             switch (parsed.Range)
             {
-                case "agenda": case "free": return device.LlmMinimalContext || !device.LlmShareCalendar;
+                case "schedule-range": case "agenda": case "free": return device.LlmMinimalContext || !device.LlmShareCalendar;
                 case "workload": return device.LlmMinimalContext || !device.LlmShareTasks;
                 case "neglect": case "productivity": return device.LlmMinimalContext || !device.LlmShareBehavior;
                 default: return false;
@@ -793,7 +793,7 @@ namespace Aegis.Windows
                     {
                         CommandOutcome local = fallback.Intent == CommandIntent.StartFocus || fallback.Intent == CommandIntent.TakeBreak
                             ? ExecuteFocusIntentLocked(fallback, now)
-                            : _conversation.Execute(_store.State, fallback, now, "offline");
+                            : _conversation.Execute(_store.State, fallback, now, "offline", _store.Device);
                         outcome = FinishOutcomeLocked(local, now, "offline", fromVoice);
                         if (outcome.Success) _store.SaveState();
                     }

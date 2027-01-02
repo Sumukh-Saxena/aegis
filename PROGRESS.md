@@ -157,3 +157,14 @@ Last updated: 2026-12-31 (session 4 — Reliability, Intelligence & Autonomy Upg
 - Attached the missing `TableLayoutPanel` to the Focus, Briefings, Voice, AI, Calendar, Transcription and Sync pages in Windows `SettingsForm.cs`, and corrected the Sync validation tab index from Calendar (6) to Sync (7).
 - Verified all eight settings tabs render with visible, scrollable content and completed a 28-field save/reload round trip covering shared settings, device settings and encrypted secrets. Audited the Android settings dialog: its single `ScrollView` already contains every field.
 - Rebuilt `windows/bin/Aegis.exe` and passed 547 Windows core checks plus the Android unit test suite.
+
+## Grounded calendar conversations and Android package
+
+- Added inclusive date-range Calendar tools that combine actual local events, dated tasks, and project deadlines under the existing per-category sharing controls. Calendar answers distinguish failed sync, lack of a successful sync, and dates outside the import window from an empty local result.
+- Added offline week and month range parsing and follow-ups. A live Groq smoke test used the schedule tool across two consecutive weeks, returned the supplied event/task/project records for the correct week, and surfaced a synthetic sync failure.
+- Reviewed Microsoft Emily, Piper Cori, and Groq Orpheus. Set Autumn as the default for new Orpheus setups and preserved persisted voice choices, native fallback, and explicit voice preview.
+
+- Fixed Orpheus WAV streams with open-ended RIFF and data lengths. Live Groq Autumn audio reached the Windows cloud player and completed playback. Both platforms include a regression test for the streamed header.
+- Visited all eight settings sections on Windows and on the Android emulator. Verified Android focus start, pause, resume, and finish. A minimized Windows instance delivered and recorded a synthetic reminder, and the emulator registered the Android background alarm.
+- Live Google Calendar sync remains pending OAuth consent. Physical Android installation, live Android Groq voice, reminder delivery under Android background restrictions, and real-use distraction interventions remain unverified. Earlier LAN sync verification used Windows and the Android emulator on this host.
+- Rebuilt both applications. The signed Android 8+ package installed as an in-place update and launched on the emulator. The transferable file is `android/app/build/outputs/apk/debug/Aegis.apk`.

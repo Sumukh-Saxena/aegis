@@ -55,7 +55,7 @@ namespace Aegis.Windows
             var serializer = new JavaScriptSerializer();
             var messages = new List<object>
             {
-                new { role = "system", content = DialogueTools.Prompt(settings) + "\nLocal time: " + TimeUtil.FormatDateTime(TimeUtil.Now()) }
+                new { role = "system", content = DialogueTools.Prompt(settings, TimeUtil.Now()) + "\nLocal time: " + TimeUtil.FormatDateTime(TimeUtil.Now()) }
             };
             if (!settings.LlmMinimalContext && settings.LlmShareHistory)
                 messages.AddRange(history.Select(turn => (object)new { role = turn.Role, content = turn.Text }));

@@ -18,6 +18,14 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class ConversationTest {
     @Test
+    fun streamedCloudVoiceHeaderUsesTheBufferedLength() {
+        val stream = java.util.Base64.getDecoder().decode("UklGRv////9XQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0Yf////8AAA==")
+        val wave = java.nio.ByteBuffer.wrap(GroqSpeech.finalizeWave(stream)).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals("cloud voice RIFF size", stream.size - 8, wave.getInt(4))
+        assertEquals("cloud voice data size", 2, wave.getInt(40))
+    }
+
+    @Test
     fun offlineConversationAndFollowUps() {
         val now = testNow()
         val state = newState()

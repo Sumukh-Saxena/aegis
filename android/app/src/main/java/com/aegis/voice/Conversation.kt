@@ -76,6 +76,11 @@ class ConversationSession {
 
         val date = Regex("\\b(today|tomorrow|(?:(?:this|next) )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|\\d{4}-\\d{2}-\\d{2})\\b").find(key)?.value.orEmpty()
         val period = Regex("\\b(morning|afternoon|evening|tonight)\\b").find(key)?.value.orEmpty()
+        val calendarQuestion = words.hasAny("schedule", "agenda", "calendar", "deadlines", "commitments") ||
+            key.startsWith("what do i have") || key.startsWith("what have i got") || key.startsWith("what is on")
+        if (calendarQuestion || dayIntent in setOf("agenda", "schedule-range")) {
+            parseRange(key, now)?.let { return it }
+        }
         val followUp = dayIntent != null && (dateOnly || (period.isNotEmpty() && Regex("^(?:and |what about |how about )").containsMatchIn(key)))
         val followUpPeriod = period.ifEmpty { if (followUp) lastPeriod else "" }
         val selectedDate = date.ifEmpty { if (dateOnly) dateText else "" }
@@ -102,6 +107,39 @@ class ConversationSession {
         text = value
     }
 
+    private fun parseRange(text: String, now: Long): ParsedCommand? {
+        val explicit = Regex("""\b(\d{4}-\d{2}-\d{2})\s+(?:to|through|until|and)\s+(\d{4}-\d{2}-\d{2})\b""").find(text)
+        val relative = Regex("""\b(?:(this|next) (week|month)|(?:next|upcoming) (?:(\d{1,2}) )?months)\b""").find(text)
+        val dates = if (explicit != null) {
+            val start = runCatching { java.time.LocalDate.parse(explicit.groupValues[1]) }.getOrNull() ?: return null
+            val end = runCatching { java.time.LocalDate.parse(explicit.groupValues[2]) }.getOrNull() ?: return null
+            if (end < start || start.year < 1900 || end.year > 9998) return null
+            start to end
+        } else if (relative != null) {
+            val day = TimeUtil.millsToLocal(now).toLocalDate()
+            val next = relative.groupValues[1] == "next"
+            when (relative.groupValues[2]) {
+                "week" -> {
+                    val start = day.minusDays(day.dayOfWeek.value - 1L).plusWeeks(if (next) 1L else 0L)
+                    start to start.plusDays(6)
+                }
+                "month" -> {
+                    val start = day.withDayOfMonth(1).plusMonths(if (next) 1L else 0L)
+                    start to start.plusMonths(1).minusDays(1)
+                }
+                else -> {
+                    val months = relative.groupValues[3].toLongOrNull() ?: 3L
+                    if (months < 1) return null
+                    day to day.plusMonths(months).minusDays(1)
+                }
+            }
+        } else return null
+        return reply("schedule-range").apply {
+            startAt = TimeUtil.dayStart(dates.first)
+            endAt = TimeUtil.dayStart(dates.second)
+        }
+    }
+
     private fun day(kind: String, date: String, period: String, now: Long, fallback: Long) = reply(kind, period).apply {
         dueAt = DateParser.tryParseDateTime(date, now, 0)?.millis ?: fallback
     }
@@ -115,7 +153,16 @@ class ConversationSession {
         }
     }
 
-    fun execute(state: AegisState, cmd: ParsedCommand, now: Long, source: String): CommandOutcome {
+    fun execute(state: AegisState, cmd: ParsedCommand, now: Long, source: String, device: DeviceSettings? = null): CommandOutcome {
+        if (cmd.intent == CommandIntent.CONVERSATION && cmd.range == "schedule-range") {
+            dayIntent = cmd.range
+            lastDay = cmd.startAt
+            lastPeriod = ""
+            taskId = ""
+            moveTitle = null
+            return CommandProcessor.success(DialogueTools.scheduleRows(state, device,
+                TimeUtil.millsToLocal(cmd.startAt).toLocalDate(), TimeUtil.millsToLocal(cmd.endAt).toLocalDate()))
+        }
         val previousTask = taskId
         taskId = ""
         moveTitle = null
@@ -197,7 +244,11 @@ class ConversationSession {
                 dayIntent = cmd.range
                 lastPeriod = cmd.text
                 lastDay = cmd.dueAt
-                describeDay(state, cmd, now)
+                val day = describeDay(state, cmd, now)
+                if (device != null && cmd.range in setOf("agenda", "free")) {
+                    val date = TimeUtil.millsToLocal(cmd.dueAt).toLocalDate()
+                    day + " " + DialogueTools.calendarCoverage(device, date, date, state.settings)
+                } else day
             }
         }
         return CommandProcessor.success(response)
